@@ -1,0 +1,69 @@
+// Package json encodes and decodes JSON configuration files.
+//
+// [Marshal] and [Unmarshal] use encoding/json/v2 and represent [time.Duration]
+// as a string such as "30s". Unmarshal rejects unknown struct fields. Its
+// signature fits github.com/luminyra/conf.
+//
+//	conf.File("app.json", json.Unmarshal)
+package json
+
+import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"time"
+)
+
+// Marshal encodes v as compact JSON. A [time.Duration] is encoded using
+// its String method. A [time.Time] with a UTC offset containing seconds
+// returns an error because RFC 3339 offsets have minute precision. Convert
+// that time to UTC to encode the same instant. Other values follow the
+// encoding/json/v2 rules, including json tags, custom marshalers and nil
+// handling. Multiple promoted fields at the same depth can be omitted when
+// they share a JSON name. Give them distinct names to encode both values.
+func Marshal(v any) ([]byte, error) {
+	return json.Marshal(v, options)
+}
+
+// Unmarshal decodes the JSON document data into the value v points to.
+//
+// Unmarshal follows the rules of encoding/json/v2, with two differences: a
+// member that matches no field is an error, and a [time.Duration] is written
+// as a string that [time.ParseDuration] accepts, such as "30s" or "1h30m".
+// Names match the json tags, or the Go field names, exactly; a type that
+// implements [encoding.TextUnmarshaler] reads a string. Fields that data does
+// not mention keep their values. Times and durations have nanosecond precision.
+//
+// A number decoded into a nil any becomes a float64 and can lose precision.
+// Use an int64 or uint64 field for exact integers in its range, or a
+// [jsontext.Value] to preserve the JSON number's original digits.
+func Unmarshal(data []byte, v any) error {
+	return json.Unmarshal(data, v, options)
+}
+
+var options = json.JoinOptions(
+	json.RejectUnknownMembers(true),
+	json.WithMarshalers(json.JoinMarshalers(
+		json.MarshalToFunc(func(enc *jsontext.Encoder, d time.Duration) error {
+			return enc.WriteToken(jsontext.String(d.String()))
+		}),
+		json.MarshalToFunc(func(_ *jsontext.Encoder, t time.Time) error {
+			if _, offset := t.Zone(); offset%60 != 0 {
+				return errors.New("RFC 3339 UTC offset must be a whole number of minutes")
+			}
+			return errors.ErrUnsupported // Use the standard library's time encoder.
+		}),
+	)),
+	json.WithUnmarshalers(json.UnmarshalFunc(func(data []byte, d *time.Duration) error {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		parsed, err := time.ParseDuration(s)
+		if err != nil {
+			return err
+		}
+		*d = parsed
+		return nil
+	})),
+)
