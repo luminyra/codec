@@ -63,6 +63,9 @@ func TestLossyNumericConversions(t *testing.T) {
 			} {
 				t.Run(tc.literal, func(t *testing.T) {
 					doc := "Value = " + tc.literal
+					if codec.name == "yaml" {
+						doc = "Value: " + tc.literal
+					}
 					err := codec.unmarshal([]byte(doc), tc.target)
 					if (err == nil) != tc.ok || err != nil && !strings.Contains(err.Error(), "line 1") {
 						t.Fatalf("Unmarshal(%q): %v", doc, err)

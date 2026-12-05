@@ -9,7 +9,7 @@ import (
 
 func TestMarshalConflictingFields(t *testing.T) {
 	type direct struct {
-		Read, Write string `toml:"path"`
+		Read, Write string `toml:"path" yaml:"path"`
 	}
 	type left struct{ Timeout int }
 	type right struct{ Timeout int }
@@ -73,10 +73,10 @@ func TestMarshalConflictingFields(t *testing.T) {
 func TestMarshalOpaqueAndEmptyStructs(t *testing.T) {
 	type marker struct{}
 	type ignored struct {
-		Secret string `toml:"-"`
+		Secret string `yaml:"-" toml:"-"`
 	}
 	type optional struct {
-		Name string `toml:",omitempty"`
+		Name string `yaml:",omitempty" toml:",omitempty"`
 	}
 	for _, codec := range formats {
 		t.Run(codec.name, func(t *testing.T) {

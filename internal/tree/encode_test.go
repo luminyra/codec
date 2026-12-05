@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/luminyra/codec/toml"
+	"github.com/luminyra/codec/yaml"
 )
 
 type port int
@@ -26,12 +27,14 @@ func (p *port) UnmarshalText(text []byte) error {
 	return err
 }
 
+// These cases exercise the Go type mapping shared by TOML and YAML.
 var formats = []struct {
 	name      string
 	marshal   func(any) ([]byte, error)
 	unmarshal func([]byte, any) error
 }{
 	{"toml", toml.Marshal, toml.Unmarshal},
+	{"yaml", yaml.Marshal, yaml.Unmarshal},
 }
 
 func TestMarshalPointerTextAndArrays(t *testing.T) {
