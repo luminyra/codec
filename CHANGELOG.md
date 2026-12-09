@@ -2,7 +2,9 @@
 
 ## [Unreleased]
 
-Planned version: `proto/v0.1.0`.
+## [proto 0.1.0] - 2026-12-09
+
+Released as `proto/v0.1.0`.
 
 ### Added
 
