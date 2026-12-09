@@ -1,0 +1,400 @@
+package parquet_test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/parquet"
+)
+
+// The files in testdata were written by parquet-go v0.33.0, an independent
+// implementation, with 300 rows in row groups of 128 and 256-byte pages:
+// v1-snappy.parquet uses version 1 data pages and Snappy, v2-gzip.parquet
+// version 2 data pages and Gzip. Columns use dictionary (cat, note), delta
+// binary (id, small), delta byte array (name), byte stream split (ratio) and
+// plain encodings. tags is a repeated column and inner a nested group.
+type fixtureRow struct {
+	ID    int64     `parquet:"id"`
+	Small int32     `parquet:"small"`
+	Cat   string    `parquet:"cat"`
+	Name  string    `parquet:"name"`
+	Blob  []byte    `parquet:"blob"`
+	Ratio float64   `parquet:"ratio"`
+	Score float32   `parquet:"score"`
+	OK    bool      `parquet:"ok"`
+	At    time.Time `parquet:"at"`
+	Note  *string   `parquet:"note"`
+}
+
+func expectedFixture(i int) fixtureRow {
+	r := fixtureRow{
+		ID: int64(i)*1000 - 5, Small: int32(i % 17), Cat: fmt.Sprintf("c%d", i%4), Name: fmt.Sprintf("customer-%05d", i),
+		Blob: []byte{byte(i)}, Ratio: float64(i) / 8, Score: float32(i) / 2, OK: i%2 == 1,
+		At: time.UnixMilli(1765000000000 + int64(i)*60000).UTC(),
+	}
+	if i%3 != 0 {
+		s := fmt.Sprintf("n%d", i%5)
+		r.Note = &s
+	}
+	return r
+}
+
+func TestReadFilesFromAnotherWriter(t *testing.T) {
+	for _, name := range []string{"v1-snappy.parquet", "v2-gzip.parquet"} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile("testdata/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []fixtureRow
+			if err := parquet.Codec.Unmarshal(data, &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 300 {
+				t.Fatalf("read %d rows", len(rows))
+			}
+			for i, got := range rows {
+				if want := expectedFixture(i); !reflect.DeepEqual(got, want) {
+					t.Fatalf("row %d = %+v, want %+v", i, got, want)
+				}
+			}
+			// Requesting the repeated or nested column is an error; an absent
+			// optional column reads as nil.
+			type tagged struct {
+				Tags string `parquet:"tags"`
+			}
+			type nested struct {
+				Inner int32 `parquet:"inner"`
+			}
+			if err := parquet.Codec.Unmarshal(data, new([]tagged)); err == nil {
+				t.Error("read a repeated column")
+			}
+			if err := parquet.Codec.Unmarshal(data, new([]nested)); err == nil {
+				t.Error("read a nested group")
+			}
+			type extra struct {
+				ID      int64   `parquet:"id"`
+				Missing *string `parquet:"missing"`
+			}
+			var ex []extra
+			if err := parquet.Codec.Unmarshal(data, &ex); err != nil || len(ex) != 300 || ex[299].ID != 298995 || ex[0].Missing != nil {
+				t.Fatalf("absent optional column: %d rows, %v", len(ex), err)
+			}
+		})
+	}
+}
+
+type allTypes struct {
+	B    bool          `parquet:"b"`
+	I    int           `parquet:"i"`
+	I8   int8          `parquet:"i8"`
+	I16  int16         `parquet:"i16"`
+	I32  int32         `parquet:"i32"`
+	I64  int64         `parquet:"i64"`
+	U    uint          `parquet:"u"`
+	U8   uint8         `parquet:"u8"`
+	U16  uint16        `parquet:"u16"`
+	U32  uint32        `parquet:"u32"`
+	U64  uint64        `parquet:"u64"`
+	F32  float32       `parquet:"f32"`
+	F64  float64       `parquet:"f64"`
+	S    string        `parquet:"s"`
+	Raw  []byte        `parquet:"raw"`
+	Fix  [3]byte       `parquet:"fix"`
+	Dur  time.Duration `parquet:"dur"`
+	At   time.Time     `parquet:"at"`
+	Ms   time.Time     `parquet:"ms,timestamp(millisecond)"`
+	Ns   time.Time     `parquet:"ns,timestamp(nanosecond)"`
+	Us   time.Time     `parquet:"us,timestamp(microsecond)"`
+	Day  time.Time     `parquet:"day,date"`
+	OB   *bool         `parquet:"ob"`
+	OS   *string       `parquet:"os"`
+	OAt  *time.Time    `parquet:"oat"`
+	Skip string        `parquet:"-"`
+	Name string
+	priv int
+}
+
+func sampleRows(n int) []allTypes {
+	base := time.Date(2026, 12, 7, 10, 11, 12, 123456789, time.UTC)
+	rows := make([]allTypes, n)
+	for i := range rows {
+		b, s, at := i%2 == 0, strings.Repeat("x", i%5), base.Add(time.Duration(i)*time.Minute).Truncate(time.Microsecond)
+		rows[i] = allTypes{
+			B: i%3 == 0, I: -i, I8: int8(i - 128), I16: int16(-i * 100), I32: math.MinInt32 + int32(i), I64: math.MaxInt64 - int64(i),
+			U: uint(i), U8: uint8(255 - i%256), U16: math.MaxUint16, U32: math.MaxUint32 - uint32(i), U64: math.MaxUint64 - uint64(i),
+			F32: float32(i) / 4, F64: -float64(i) / 3, S: fmt.Sprintf("订单-%d", i), Raw: []byte{byte(i), 0}, Fix: [3]byte{1, byte(i), 3},
+			Dur: time.Duration(i) * time.Second, At: base.Truncate(time.Microsecond), Ms: base.Truncate(time.Millisecond),
+			Ns: base.Add(time.Duration(i)), Us: base.Truncate(time.Microsecond), Day: time.Date(1969, 12, 31-i%3, 0, 0, 0, 0, time.UTC),
+			Name: "n",
+		}
+		if i%4 != 0 {
+			rows[i].OB, rows[i].OS, rows[i].OAt = &b, &s, &at
+		}
+	}
+	return rows
+}
+
+func TestAllTypesRoundTrip(t *testing.T) {
+	for _, c := range []parquet.Compression{parquet.Snappy, parquet.Gzip, parquet.Uncompressed} {
+		in := sampleRows(500)
+		var buf bytes.Buffer
+		w := parquet.NewWriter[allTypes](&buf, parquet.WriterConfig{Compression: c, RowGroupSize: 64})
+		for i := 0; i < len(in); i += 100 {
+			if n, err := w.Write(in[i : i+100]); err != nil || n != 100 {
+				t.Fatalf("Write = %d, %v", n, err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err == nil {
+			t.Fatal("closed twice")
+		}
+		var out []allTypes
+		if err := parquet.Codec.Unmarshal(buf.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		for i := range in {
+			in[i].Skip = ""
+			if !reflect.DeepEqual(out[i], in[i]) {
+				t.Fatalf("compression %d row %d\n got %+v\nwant %+v", c, i, out[i], in[i])
+			}
+		}
+	}
+}
+
+func TestProjectionConversions(t *testing.T) {
+	data, err := parquet.Codec.Marshal(sampleRows(10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Integers widen, floats widen, fixed and byte arrays fill strings and
+	// slices, and values out of the destination's range fail when read.
+	type wide struct {
+		I8  int64   `parquet:"i8"`
+		U8  int     `parquet:"u8"`
+		U32 uint64  `parquet:"u32"`
+		F32 float64 `parquet:"f32"`
+		Fix string  `parquet:"fix"`
+		Raw string  `parquet:"raw"`
+		S   []byte  `parquet:"s"`
+		Ns  *int64  `parquet:"ns"`
+		Day int32   `parquet:"day"`
+	}
+	var got []wide
+	if err := parquet.Codec.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got[1].I8 != -127 || got[1].U8 != 254 || got[1].U32 != math.MaxUint32-1 || got[1].F32 != 0.25 || got[1].Fix != "\x01\x01\x03" || got[1].Day != -2 || *got[1].Ns == 0 {
+		t.Fatalf("got %+v", got[1])
+	}
+	for _, dst := range []any{
+		new([]struct {
+			V int8 `parquet:"i32"`
+		}),
+		new([]struct {
+			V uint32 `parquet:"i8"`
+		}),
+		new([]struct {
+			V int64 `parquet:"u64"`
+		}),
+		new([]struct {
+			V uint8 `parquet:"u16"`
+		}),
+		new([]struct {
+			V bool `parquet:"ob"`
+		}),
+	} {
+		if err := parquet.Codec.Unmarshal(data, dst); err == nil {
+			t.Errorf("Unmarshal into %T succeeded", dst)
+		}
+	}
+	for _, dst := range []any{
+		new([]struct {
+			V string `parquet:"i32"`
+		}),
+		new([]struct {
+			V float32 `parquet:"f64"`
+		}),
+		new([]struct {
+			V time.Time `parquet:"i64"`
+		}),
+		new([]struct {
+			V bool `parquet:"s"`
+		}),
+		new([]struct {
+			V [2]byte `parquet:"fix"`
+		}),
+		new([]struct {
+			V int64 `parquet:"missing"`
+		}),
+	} {
+		if err := parquet.Codec.Unmarshal(data, dst); err == nil || errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("Unmarshal into %T = %v", dst, err)
+		}
+	}
+}
+
+func TestStreamingReader(t *testing.T) {
+	in := sampleRows(130)
+	var buf bytes.Buffer
+	w := parquet.NewWriter[*allTypes](&buf, parquet.WriterConfig{RowGroupSize: 50})
+	ptrs := make([]*allTypes, len(in))
+	for i := range in {
+		ptrs[i] = &in[i]
+	}
+	if _, err := w.Write(ptrs); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := parquet.NewReader[allTypes](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	total := 0
+	batch := make([]allTypes, 64)
+	for {
+		n, err := r.Read(batch)
+		for i := range n {
+			if batch[i].S != in[total+i].S {
+				t.Fatalf("row %d = %q", total+i, batch[i].S)
+			}
+		}
+		total += n
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if total != len(in) {
+		t.Fatalf("read %d rows", total)
+	}
+	if n, err := r.Read(batch); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("read after EOF = %d, %v", n, err)
+	}
+}
+
+func TestSchemaErrors(t *testing.T) {
+	for _, row := range []any{
+		[]struct {
+			A, B int `parquet:"x"`
+		}{},
+		[]struct {
+			L []int
+		}{},
+		[]struct {
+			A [2]int
+		}{},
+		[]struct {
+			M map[string]int
+		}{},
+		[]struct {
+			T time.Time `parquet:"t,bogus"`
+		}{},
+		[]struct {
+			unexported int
+		}{},
+	} {
+		if _, err := parquet.Codec.Marshal(row); !errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("Marshal(%T) = %v", row, err)
+		}
+	}
+	w := parquet.NewWriter[allTypes](io.Discard, parquet.WriterConfig{Compression: 9})
+	if _, err := w.Write(nil); err == nil {
+		t.Error("accepted unknown compression")
+	}
+}
+
+type failingWriter struct{ after int }
+
+func (f *failingWriter) Write(p []byte) (int, error) {
+	if f.after <= 0 {
+		return 0, errors.New("disk full")
+	}
+	f.after--
+	return len(p), nil
+}
+
+func TestWriterErrors(t *testing.T) {
+	for after := range 4 {
+		w := parquet.NewWriter[allTypes](&failingWriter{after}, parquet.WriterConfig{RowGroupSize: 2})
+		_, werr := w.Write(sampleRows(3))
+		if cerr := w.Close(); werr == nil && cerr == nil {
+			t.Fatalf("after %d writes: no error", after)
+		}
+	}
+}
+
+func FuzzReader(f *testing.F) {
+	for _, name := range []string{"v1-snappy.parquet", "v2-gzip.parquet"} {
+		data, err := os.ReadFile("testdata/" + name)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(data)
+	}
+	small, _ := parquet.Codec.Marshal(sampleRows(3))
+	f.Add(small)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var rows []fixtureRow
+		_ = parquet.Codec.Unmarshal(data, &rows)
+		var all []allTypes
+		_ = parquet.Codec.Unmarshal(data, &all)
+	})
+}
+
+func TestCorruptFiles(t *testing.T) {
+	good, err := os.ReadFile("testdata/v2-gzip.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	footer := func(n uint32) []byte {
+		b := bytes.Clone(good)
+		binary.LittleEndian.PutUint32(b[len(b)-8:], n)
+		return b
+	}
+	for name, data := range map[string][]byte{
+		"short":        []byte("PAR1PAR1"),
+		"no head":      append([]byte("XXXX"), good[4:]...),
+		"no tail":      append(bytes.Clone(good[:len(good)-4]), "XXXX"...),
+		"long footer":  footer(uint32(len(good))),
+		"empty footer": footer(0),
+	} {
+		if err := parquet.Codec.Unmarshal(data, new([]fixtureRow)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Single-byte changes must fail cleanly or decode, never panic. Every byte
+	// of the footer metadata is changed, and a sample of the page data.
+	meta := len(good) - 8 - int(binary.LittleEndian.Uint32(good[len(good)-8:]))
+	for i := range good {
+		if i < meta && i%17 != 0 {
+			continue
+		}
+		for _, x := range []byte{0xff, 0x01} {
+			bad := bytes.Clone(good)
+			bad[i] ^= x
+			_ = parquet.Codec.Unmarshal(bad, new([]fixtureRow))
+		}
+	}
+	// A truncated file is reported by the io.ReaderAt.
+	if _, err := parquet.NewReader[fixtureRow](bytes.NewReader(good[:len(good)/2]), int64(len(good))); err == nil {
+		t.Error("accepted a file shorter than its size")
+	}
+}

@@ -1,0 +1,107 @@
+// Package avro encodes Avro data with known writer and reader schemas.
+// A codec may use raw binary or a Confluent frame with a fixed schema ID.
+//
+// Records map to structs, whose avro tags name the fields, or to maps with
+// string keys. A union with null maps to a pointer or interface. Logical types
+// map to time.Time (date and timestamps), time.Duration (time of day) and
+// big.Rat (decimal). Decoding into an interface yields map[string]any for
+// records and maps, []any for arrays, int for int and int64 for long.
+//
+// Decoding accepts up to 10,000 entries in each Avro map.
+package avro
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"reflect"
+
+	"github.com/luminyra/codec"
+)
+
+// Config specifies the writer schema, optional reader schema, and wire format.
+type Config struct {
+	// Schema is the required JSON writer schema for both encoding and decoding.
+	Schema string
+	// ReaderSchema is the JSON schema to resolve against the writer for decoding.
+	// An empty string uses Schema directly.
+	ReaderSchema string
+	// SchemaID is the writer ID in the five-byte Confluent header. Zero uses raw binary.
+	SchemaID int
+}
+
+type avroCodec struct {
+	writer *schema
+	reader *schema
+	id     uint32
+}
+
+// New parses the schemas, validates their compatibility, and returns a codec
+// safe for concurrent use. Each codec reads one writer version and rejects
+// frames carrying a different schema ID. Reading follows the schema
+// resolution rules of the Avro specification, including type promotion,
+// field defaults and aliases.
+func New(cfg Config) (codec.Codec, error) {
+	if cfg.SchemaID < 0 || uint64(cfg.SchemaID) > math.MaxUint32 {
+		return nil, fmt.Errorf("avro: schema ID %d is outside the uint32 range", cfg.SchemaID)
+	}
+	// Each schema is parsed on its own. Names in a different version of the
+	// same record never affect reference resolution in this one.
+	writer, err := parse(cfg.Schema)
+	if err != nil {
+		return nil, fmt.Errorf("avro: writer schema: %w", err)
+	}
+	reader := writer
+	if cfg.ReaderSchema != "" {
+		if reader, err = parse(cfg.ReaderSchema); err != nil {
+			return nil, fmt.Errorf("avro: reader schema: %w", err)
+		}
+		if err := compatible(writer, reader, map[[2]*schema]bool{}); err != nil {
+			return nil, fmt.Errorf("avro: incompatible reader schema: %w", err)
+		}
+	}
+	return &avroCodec{writer, reader, uint32(cfg.SchemaID)}, nil
+}
+
+func (c *avroCodec) ContentType() string { return "application/avro" }
+
+func (c *avroCodec) Marshal(v any) ([]byte, error) {
+	e := encoder{}
+	if c.id != 0 {
+		e.buf = binary.BigEndian.AppendUint32([]byte{0}, c.id)
+	}
+	if err := e.encode(c.writer, reflect.ValueOf(v)); err != nil {
+		return nil, err
+	}
+	return e.buf, nil
+}
+
+func (c *avroCodec) Unmarshal(data []byte, v any) error {
+	if c.id != 0 {
+		if len(data) < 5 {
+			return fmt.Errorf("avro: Confluent header: %w", io.ErrUnexpectedEOF)
+		}
+		if data[0] != 0 {
+			return fmt.Errorf("avro: invalid Confluent magic byte %#x", data[0])
+		}
+		if id := binary.BigEndian.Uint32(data[1:5]); id != c.id {
+			return fmt.Errorf("avro: received writer schema ID %d, expected %d", id, c.id)
+		}
+		data = data[5:]
+	}
+	dst := reflect.ValueOf(v)
+	if dst.Kind() != reflect.Pointer || dst.IsNil() {
+		return fmt.Errorf("avro: decoding requires a non-nil pointer, got %T: %w", v, codec.ErrUnsupportedType)
+	}
+	d := decoder{data: data}
+	generic, err := d.read(c.writer, c.reader)
+	if err != nil {
+		return err
+	}
+	if d.remaining() != 0 {
+		return errors.New("avro: trailing data")
+	}
+	return assign(c.reader, generic, dst.Elem())
+}

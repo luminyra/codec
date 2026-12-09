@@ -1,0 +1,79 @@
+// Package codec defines encoders and decoders for configuration and data formats.
+package codec
+
+import (
+	"errors"
+	"fmt"
+	"mime"
+	"strings"
+
+	"github.com/luminyra/errs"
+)
+
+// Codec encodes and decodes a single format. Its methods must be safe for concurrent use.
+type Codec interface {
+	// ContentType returns the MIME type used in HTTP and message headers.
+	ContentType() string
+	// Marshal encodes v.
+	Marshal(v any) ([]byte, error)
+	// Unmarshal decodes data into the value v points to.
+	Unmarshal(data []byte, v any) error
+}
+
+// ErrUnsupportedType indicates that a value is unsuitable for a format.
+// Its machine-readable code is CODEC_UNSUPPORTED_TYPE.
+var ErrUnsupportedType = errs.New("codec: unsupported type", errs.Code.Attr("CODEC_UNSUPPORTED_TYPE"))
+
+// Registry indexes codecs by media type. A registry is immutable after construction.
+type Registry struct {
+	byType   map[string]Codec
+	fallback Codec
+}
+
+// NewRegistry indexes codecs and selects the first as the default. It returns
+// an error for an empty list, an invalid media type or a duplicate media type.
+func NewRegistry(codecs ...Codec) (*Registry, error) {
+	if len(codecs) == 0 {
+		return nil, errors.New("codec: registry requires at least one codec")
+	}
+	r := &Registry{byType: make(map[string]Codec, len(codecs)), fallback: codecs[0]}
+	for _, c := range codecs {
+		if c == nil {
+			return nil, errors.New("codec: nil codec")
+		}
+		raw := c.ContentType()
+		key, err := mediaType(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := r.byType[key]; exists {
+			return nil, fmt.Errorf("codec: duplicate media type %q", key)
+		}
+		r.byType[key] = c
+	}
+	return r, nil
+}
+
+// Lookup finds a codec by media type, ignoring case and MIME parameters.
+func (r *Registry) Lookup(contentType string) (Codec, bool) {
+	key, err := mediaType(contentType)
+	if err != nil {
+		return nil, false
+	}
+	c, ok := r.byType[key]
+	return c, ok
+}
+
+// Default returns the first codec passed to NewRegistry.
+func (r *Registry) Default() Codec {
+	return r.fallback
+}
+
+func mediaType(raw string) (string, error) {
+	base, _, _ := strings.Cut(raw, ";")
+	name, _, err := mime.ParseMediaType(base)
+	if err != nil || !strings.Contains(name, "/") {
+		return "", fmt.Errorf("codec: invalid media type %q", raw)
+	}
+	return name, nil
+}

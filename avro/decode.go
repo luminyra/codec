@@ -1,0 +1,414 @@
+package avro
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"slices"
+)
+
+// maxCollection bounds the entries in one decoded map, and in one array whose
+// items may occupy zero bytes, so a few bytes of input cannot demand an
+// arbitrarily large allocation or loop.
+const maxCollection = 10_000
+
+// unionValue is the generic representation of a union datum: the index of the
+// reader branch and the value decoded for it.
+type unionValue struct {
+	index int
+	value any
+}
+
+// promotable reports whether data written as w can be read as r.
+func promotable(w, r kind) bool {
+	switch w {
+	case kindInt:
+		return r == kindLong || r == kindFloat || r == kindDouble
+	case kindLong:
+		return r == kindFloat || r == kindDouble
+	case kindFloat:
+		return r == kindDouble
+	case kindString:
+		return r == kindBytes
+	case kindBytes:
+		return r == kindString
+	}
+	return false
+}
+
+func namesMatch(w, r *schema) bool {
+	if shortName(w.name) == shortName(r.name) {
+		return true
+	}
+	return slices.ContainsFunc(r.aliases, func(a string) bool { return a == w.name || shortName(a) == shortName(w.name) })
+}
+
+// matches reports whether reader schema r is a candidate for writer schema w,
+// which decides the branch a union resolves to.
+func matches(w, r *schema) bool {
+	if w.kind != r.kind {
+		return promotable(w.kind, r.kind)
+	}
+	switch w.kind {
+	case kindRecord, kindEnum:
+		return namesMatch(w, r)
+	case kindFixed:
+		return namesMatch(w, r) && w.size == r.size
+	}
+	return true
+}
+
+func readerBranch(w, r *schema) (int, bool) {
+	for i, b := range r.branches {
+		if matches(w, b) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func readerField(r *schema, name string) *field {
+	for _, f := range r.fields {
+		if f.name == name || slices.Contains(f.aliases, name) {
+			return f
+		}
+	}
+	return nil
+}
+
+func writerField(w *schema, rf *field) *field {
+	for _, f := range w.fields {
+		if f.name == rf.name || slices.Contains(rf.aliases, f.name) {
+			return f
+		}
+	}
+	return nil
+}
+
+// compatible checks at construction time that every datum written with w can
+// be read as r. A writer union needs only one resolvable branch: data in other
+// branches fails when it is decoded, as the specification describes.
+func compatible(w, r *schema, seen map[[2]*schema]bool) error {
+	if seen[[2]*schema{w, r}] {
+		return nil
+	}
+	seen[[2]*schema{w, r}] = true
+	if w.kind == kindUnion {
+		var errs []error
+		for _, b := range w.branches {
+			err := compatible(b, r, seen)
+			if err == nil {
+				return nil
+			}
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
+	}
+	if r.kind == kindUnion {
+		i, ok := readerBranch(w, r)
+		if !ok {
+			return fmt.Errorf("no branch of the reader union accepts %s", w.display())
+		}
+		return compatible(w, r.branches[i], seen)
+	}
+	if !matches(w, r) {
+		return fmt.Errorf("writer %s cannot be read as %s", w.display(), r.display())
+	}
+	switch r.kind {
+	case kindRecord:
+		for _, rf := range r.fields {
+			wf := writerField(w, rf)
+			if wf == nil {
+				if rf.def.IsNone() {
+					return fmt.Errorf("reader field %s.%s has no default and is missing from the writer", r.name, rf.name)
+				}
+				continue
+			}
+			if err := compatible(wf.typ, rf.typ, seen); err != nil {
+				return fmt.Errorf("field %s.%s: %w", r.name, rf.name, err)
+			}
+		}
+	case kindArray:
+		return compatible(w.items, r.items, seen)
+	case kindMap:
+		return compatible(w.values, r.values, seen)
+	}
+	return nil
+}
+
+type decoder struct {
+	data []byte
+	pos  int
+}
+
+var errTruncated = fmt.Errorf("avro: %w", io.ErrUnexpectedEOF)
+
+func (d *decoder) remaining() int { return len(d.data) - d.pos }
+
+func (d *decoder) long() (int64, error) {
+	var u uint64
+	for shift := uint(0); shift < 70; shift += 7 {
+		if d.pos >= len(d.data) {
+			return 0, errTruncated
+		}
+		b := d.data[d.pos]
+		d.pos++
+		if shift == 63 && b > 1 {
+			return 0, errors.New("avro: varint overflows 64 bits")
+		}
+		u |= uint64(b&0x7f) << shift
+		if b < 0x80 {
+			return int64(u>>1) ^ -int64(u&1), nil
+		}
+	}
+	return 0, errors.New("avro: varint overflows 64 bits")
+}
+
+func (d *decoder) int() (int32, error) {
+	v, err := d.long()
+	if err == nil && v != int64(int32(v)) {
+		err = fmt.Errorf("avro: int %d out of range", v)
+	}
+	return int32(v), err
+}
+
+func (d *decoder) fixed(n int) ([]byte, error) {
+	if n < 0 || n > d.remaining() {
+		return nil, errTruncated
+	}
+	b := d.data[d.pos : d.pos+n : d.pos+n]
+	d.pos += n
+	return b, nil
+}
+
+func (d *decoder) bytes() ([]byte, error) {
+	n, err := d.long()
+	if err != nil {
+		return nil, err
+	}
+	if n < 0 || n > int64(d.remaining()) {
+		return nil, errTruncated
+	}
+	return d.fixed(int(n))
+}
+
+// blockCount reads the item count of the next array or map block. A negative
+// count is followed by the block's size in bytes, which is not needed here.
+func (d *decoder) blockCount() (int64, error) {
+	n, err := d.long()
+	if err != nil || n >= 0 {
+		return n, err
+	}
+	if n == math.MinInt64 {
+		return 0, errors.New("avro: invalid block count")
+	}
+	if _, err := d.long(); err != nil {
+		return 0, err
+	}
+	return -n, nil
+}
+
+// zeroWidth reports whether a datum of s may occupy no bytes.
+func zeroWidth(s *schema, seen map[*schema]bool) bool {
+	switch s.kind {
+	case kindNull:
+		return true
+	case kindFixed:
+		return s.size == 0
+	case kindRecord:
+		if seen[s] {
+			return false
+		}
+		seen[s] = true
+		for _, f := range s.fields {
+			if !zeroWidth(f.typ, seen) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// read decodes one datum written with w and resolves it to the generic
+// representation of reader schema r.
+func (d *decoder) read(w, r *schema) (any, error) {
+	if w.kind == kindUnion {
+		i, err := d.long()
+		if err != nil {
+			return nil, err
+		}
+		if i < 0 || i >= int64(len(w.branches)) {
+			return nil, fmt.Errorf("avro: union branch %d out of range", i)
+		}
+		w = w.branches[i]
+	}
+	if r.kind == kindUnion {
+		i, ok := readerBranch(w, r)
+		if !ok {
+			return nil, fmt.Errorf("avro: no branch of the reader union accepts %s", w.display())
+		}
+		v, err := d.read(w, r.branches[i])
+		return unionValue{i, v}, err
+	}
+	if !matches(w, r) {
+		return nil, fmt.Errorf("avro: writer %s cannot be read as %s", w.display(), r.display())
+	}
+	switch w.kind {
+	case kindNull:
+		return nil, nil
+	case kindBoolean:
+		b, err := d.fixed(1)
+		if err != nil {
+			return nil, err
+		}
+		if b[0] > 1 {
+			return nil, fmt.Errorf("avro: invalid boolean byte %#x", b[0])
+		}
+		return b[0] == 1, nil
+	case kindInt:
+		v, err := d.int()
+		return promote(int64(v), r.kind), err
+	case kindLong:
+		v, err := d.long()
+		return promote(v, r.kind), err
+	case kindFloat:
+		b, err := d.fixed(4)
+		if err != nil {
+			return nil, err
+		}
+		f := math.Float32frombits(uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24)
+		if r.kind == kindDouble {
+			return float64(f), nil
+		}
+		return f, nil
+	case kindDouble:
+		b, err := d.fixed(8)
+		if err != nil {
+			return nil, err
+		}
+		var u uint64
+		for i := 7; i >= 0; i-- {
+			u = u<<8 | uint64(b[i])
+		}
+		return math.Float64frombits(u), nil
+	case kindBytes, kindString:
+		b, err := d.bytes()
+		if err != nil {
+			return nil, err
+		}
+		if r.kind == kindString {
+			return string(b), nil
+		}
+		return slices.Clone(b), nil
+	case kindFixed:
+		b, err := d.fixed(w.size)
+		return slices.Clone(b), err
+	case kindEnum:
+		i, err := d.int()
+		if err != nil {
+			return nil, err
+		}
+		if i < 0 || int(i) >= len(w.symbols) {
+			return nil, fmt.Errorf("avro: enum index %d out of range", i)
+		}
+		sym := w.symbols[i]
+		if slices.Contains(r.symbols, sym) {
+			return sym, nil
+		}
+		if r.enumDef != "" {
+			return r.enumDef, nil
+		}
+		return nil, fmt.Errorf("avro: enum %s has no symbol %s", r.name, sym)
+	case kindRecord:
+		out := make(map[string]any, len(r.fields))
+		for _, wf := range w.fields {
+			rf := readerField(r, wf.name)
+			target := wf.typ
+			if rf != nil {
+				target = rf.typ
+			}
+			v, err := d.read(wf.typ, target)
+			if err != nil {
+				return nil, fmt.Errorf("%w (field %s.%s)", err, w.name, wf.name)
+			}
+			if rf != nil {
+				out[rf.name] = v
+			}
+		}
+		for _, rf := range r.fields {
+			if _, ok := out[rf.name]; !ok {
+				def, ok := rf.def.Get()
+				if !ok {
+					return nil, fmt.Errorf("avro: field %s.%s is missing and has no default", r.name, rf.name)
+				}
+				out[rf.name] = def
+			}
+		}
+		return out, nil
+	case kindArray:
+		limit := int64(-1)
+		if zeroWidth(w.items, map[*schema]bool{}) {
+			limit = maxCollection
+		}
+		var out []any
+		for {
+			n, err := d.blockCount()
+			if err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				return out, nil
+			}
+			if (limit < 0 && n > int64(d.remaining())) || (limit >= 0 && int64(len(out))+n > limit) {
+				return nil, fmt.Errorf("avro: array block of %d items exceeds the input", n)
+			}
+			for range n {
+				v, err := d.read(w.items, r.items)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, v)
+			}
+		}
+	case kindMap:
+		out := map[string]any{}
+		for {
+			n, err := d.blockCount()
+			if err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				return out, nil
+			}
+			if int64(len(out))+n > maxCollection {
+				return nil, fmt.Errorf("avro: map exceeds %d entries", maxCollection)
+			}
+			for range n {
+				k, err := d.bytes()
+				if err != nil {
+					return nil, err
+				}
+				v, err := d.read(w.values, r.values)
+				if err != nil {
+					return nil, err
+				}
+				out[string(k)] = v
+			}
+		}
+	}
+	return nil, fmt.Errorf("avro: unsupported schema %s", w.display())
+}
+
+func promote(v int64, k kind) any {
+	switch k {
+	case kindInt:
+		return int32(v)
+	case kindFloat:
+		return float32(v)
+	case kindDouble:
+		return float64(v)
+	}
+	return v
+}

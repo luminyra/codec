@@ -1,0 +1,313 @@
+package avro
+
+import (
+	"fmt"
+	"math"
+	"math/big"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/luminyra/coll"
+)
+
+var (
+	timeType     = reflect.TypeFor[time.Time]()
+	durationType = reflect.TypeFor[time.Duration]()
+	ratType      = reflect.TypeFor[big.Rat]()
+)
+
+var structFields sync.Map // reflect.Type -> map[string][]int
+
+// fieldsOf maps Avro field names to struct field indexes. The avro tag sets
+// the name, "-" skips a field, and untagged exported fields use the Go name.
+func fieldsOf(t reflect.Type) map[string][]int {
+	if cached, ok := structFields.Load(t); ok {
+		return cached.(map[string][]int)
+	}
+	out := map[string][]int{}
+	for f := range t.Fields() {
+		if !f.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("avro"), ",")
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		out[name] = f.Index
+	}
+	structFields.Store(t, out)
+	return out
+}
+
+// natural converts a generic value of schema s to the Go value stored in an
+// interface: records and maps become map[string]any, arrays []any, and
+// logical types their Go types. Maps, slices and byte slices are copied, so
+// shared defaults are never aliased.
+func natural(s *schema, v any) any {
+	if u, ok := v.(unionValue); ok {
+		return natural(s.branches[u.index], u.value)
+	}
+	if v == nil {
+		return nil
+	}
+	if lv, ok := logicalValue(s, v); ok {
+		return lv
+	}
+	switch s.kind {
+	case kindInt:
+		return int(v.(int32))
+	case kindBytes, kindFixed:
+		return append([]byte(nil), v.([]byte)...)
+	case kindRecord:
+		in := v.(map[string]any)
+		out := make(map[string]any, len(in))
+		for _, f := range s.fields {
+			out[f.name] = natural(f.typ, in[f.name])
+		}
+		return out
+	case kindMap:
+		return coll.MapValues(v.(map[string]any), func(item any) any { return natural(s.values, item) })
+	case kindArray:
+		return coll.Map(v.([]any), func(item any) any { return natural(s.items, item) })
+	}
+	return v
+}
+
+func logicalValue(s *schema, v any) (any, bool) {
+	switch s.logical {
+	case "date":
+		return time.Unix(int64(v.(int32))*86400, 0).UTC(), true
+	case "time-millis":
+		return time.Duration(v.(int32)) * time.Millisecond, true
+	case "time-micros":
+		return time.Duration(v.(int64)) * time.Microsecond, true
+	case "timestamp-millis", "local-timestamp-millis":
+		return time.UnixMilli(v.(int64)).UTC(), true
+	case "timestamp-micros", "local-timestamp-micros":
+		return time.UnixMicro(v.(int64)).UTC(), true
+	case "timestamp-nanos", "local-timestamp-nanos":
+		return time.Unix(0, v.(int64)).UTC(), true
+	case "decimal":
+		unscaled := twosComplement(v.([]byte))
+		return new(big.Rat).SetFrac(unscaled, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(s.scale)), nil)), true
+	}
+	return nil, false
+}
+
+func twosComplement(b []byte) *big.Int {
+	n := new(big.Int).SetBytes(b)
+	if len(b) > 0 && b[0]&0x80 != 0 {
+		n.Sub(n, new(big.Int).Lsh(big.NewInt(1), uint(8*len(b))))
+	}
+	return n
+}
+
+// assign stores generic value v of reader schema s in dst.
+func assign(s *schema, v any, dst reflect.Value) error {
+	if u, ok := v.(unionValue); ok {
+		return assign(s.branches[u.index], u.value, dst)
+	}
+	switch dst.Kind() {
+	case reflect.Interface:
+		n := natural(s, v)
+		if n == nil {
+			dst.SetZero()
+			return nil
+		}
+		if !reflect.TypeOf(n).AssignableTo(dst.Type()) {
+			return mismatch(s, dst)
+		}
+		dst.Set(reflect.ValueOf(n))
+		return nil
+	case reflect.Pointer:
+		if v == nil {
+			dst.SetZero()
+			return nil
+		}
+		if dst.IsNil() {
+			dst.Set(reflect.New(dst.Type().Elem()))
+		}
+		return assign(s, v, dst.Elem())
+	}
+	if v == nil {
+		switch dst.Kind() {
+		case reflect.Map, reflect.Slice:
+			dst.SetZero()
+			return nil
+		}
+		return mismatch(s, dst)
+	}
+	if s.logical != "" {
+		if lv, _ := logicalValue(s, v); lv != nil {
+			if ok, err := assignLogical(lv, dst); ok || err != nil {
+				return err
+			}
+		}
+	}
+	switch s.kind {
+	case kindBoolean:
+		if dst.Kind() == reflect.Bool {
+			dst.SetBool(v.(bool))
+			return nil
+		}
+	case kindInt, kindLong:
+		n, _ := v.(int64)
+		if i, ok := v.(int32); ok {
+			n = int64(i)
+		}
+		return assignInt(s, n, dst)
+	case kindFloat, kindDouble:
+		f, _ := v.(float64)
+		if f32, ok := v.(float32); ok {
+			f = float64(f32)
+		}
+		if dst.Kind() == reflect.Float32 || dst.Kind() == reflect.Float64 {
+			dst.SetFloat(f)
+			return nil
+		}
+	case kindString, kindEnum:
+		if dst.Kind() == reflect.String {
+			dst.SetString(v.(string))
+			return nil
+		}
+	case kindBytes, kindFixed:
+		b := v.([]byte)
+		switch {
+		case dst.Kind() == reflect.Slice && dst.Type().Elem().Kind() == reflect.Uint8:
+			dst.SetBytes(append([]byte(nil), b...))
+			return nil
+		case dst.Kind() == reflect.Array && dst.Type().Elem().Kind() == reflect.Uint8 && dst.Len() == len(b):
+			reflect.Copy(dst, reflect.ValueOf(b))
+			return nil
+		}
+	case kindRecord:
+		return assignRecord(s, v.(map[string]any), dst)
+	case kindMap:
+		return assignMap(s, v.(map[string]any), dst, func(string) *schema { return s.values })
+	case kindArray:
+		return assignArray(s, v.([]any), dst)
+	}
+	return mismatch(s, dst)
+}
+
+func mismatch(s *schema, dst reflect.Value) error {
+	return fmt.Errorf("avro: cannot decode %s into %v", s.display(), dst.Type())
+}
+
+func assignLogical(v any, dst reflect.Value) (bool, error) {
+	switch lv := v.(type) {
+	case time.Time:
+		if dst.Type() == timeType {
+			dst.Set(reflect.ValueOf(lv))
+			return true, nil
+		}
+	case time.Duration:
+		if dst.Type() == durationType {
+			dst.SetInt(int64(lv))
+			return true, nil
+		}
+	case *big.Rat:
+		if dst.Type() == ratType {
+			dst.Set(reflect.ValueOf(*lv))
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func assignInt(s *schema, n int64, dst reflect.Value) error {
+	switch dst.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if dst.OverflowInt(n) {
+			return fmt.Errorf("avro: %d overflows %v", n, dst.Type())
+		}
+		dst.SetInt(n)
+		return nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		if n < 0 || dst.OverflowUint(uint64(n)) {
+			return fmt.Errorf("avro: %d overflows %v", n, dst.Type())
+		}
+		dst.SetUint(uint64(n))
+		return nil
+	case reflect.Float32, reflect.Float64:
+		if math.Abs(float64(n)) <= 1<<53 {
+			dst.SetFloat(float64(n))
+			return nil
+		}
+	}
+	return mismatch(s, dst)
+}
+
+func assignRecord(s *schema, rec map[string]any, dst reflect.Value) error {
+	switch dst.Kind() {
+	case reflect.Struct:
+		index := fieldsOf(dst.Type())
+		for _, f := range s.fields {
+			path, ok := index[f.name]
+			if !ok {
+				continue // the Go type does not need this field
+			}
+			if err := assign(f.typ, rec[f.name], dst.FieldByIndex(path)); err != nil {
+				return fmt.Errorf("%w (field %s.%s)", err, s.name, f.name)
+			}
+		}
+		return nil
+	case reflect.Map:
+		byField := make(map[string]*schema, len(s.fields))
+		for _, f := range s.fields {
+			byField[f.name] = f.typ
+		}
+		return assignMap(s, rec, dst, func(k string) *schema { return byField[k] })
+	}
+	return mismatch(s, dst)
+}
+
+// assignMap fills a map with string keys, decoding each value with the schema
+// that valueSchema returns for its key.
+func assignMap(s *schema, m map[string]any, dst reflect.Value, valueSchema func(key string) *schema) error {
+	t := dst.Type()
+	if t.Kind() != reflect.Map || t.Key().Kind() != reflect.String {
+		return mismatch(s, dst)
+	}
+	if dst.IsNil() {
+		dst.Set(reflect.MakeMapWithSize(t, len(m)))
+	}
+	for k, v := range m {
+		item := reflect.New(t.Elem()).Elem()
+		if err := assign(valueSchema(k), v, item); err != nil {
+			return err
+		}
+		dst.SetMapIndex(reflect.ValueOf(k).Convert(t.Key()), item)
+	}
+	return nil
+}
+
+func assignArray(s *schema, items []any, dst reflect.Value) error {
+	switch dst.Kind() {
+	case reflect.Slice:
+		out := reflect.MakeSlice(dst.Type(), len(items), len(items))
+		for i, item := range items {
+			if err := assign(s.items, item, out.Index(i)); err != nil {
+				return err
+			}
+		}
+		dst.Set(out)
+		return nil
+	case reflect.Array:
+		if dst.Len() != len(items) {
+			return fmt.Errorf("avro: array of %d items does not fit %v", len(items), dst.Type())
+		}
+		for i, item := range items {
+			if err := assign(s.items, item, dst.Index(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return mismatch(s, dst)
+}

@@ -12,7 +12,17 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"time"
+
+	"github.com/luminyra/codec/internal/format"
 )
+
+// Codec reads and writes JSON configuration documents and rejects unknown fields.
+var Codec = format.New("application/json", Marshal, Unmarshal)
+
+// Lenient reads and writes JSON data with string durations and ignores unknown fields.
+var Lenient = format.New("application/json", Marshal, func(data []byte, v any) error {
+	return json.Unmarshal(data, v, options, json.RejectUnknownMembers(false))
+})
 
 // Marshal encodes v as compact JSON. A [time.Duration] is encoded using
 // its String method. A [time.Time] with a UTC offset containing seconds

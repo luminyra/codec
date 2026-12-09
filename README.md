@@ -2,17 +2,25 @@
 
 # codec
 
-Read and write configuration files in Go 1.27 and later. Each format package provides `Marshal(v any) ([]byte, error)` and `Unmarshal(data []byte, v any) error` and uses only the standard library.
+Encode and decode configuration files and application data in Go 1.27 and later. The root module, including MessagePack, Avro and Parquet, depends on the standard library and the Luminyra coll and errs packages. Each format implements `codec.Codec` with a media type, marshal and unmarshal methods.
 
-| Import | File format |
+| Import | Format |
 | --- | --- |
 | `github.com/luminyra/codec/json` | Compact JSON via `encoding/json/v2`, with duration strings and strict unknown-field checks on read |
 | `github.com/luminyra/codec/toml` | TOML 1.0, including dotted keys, arrays of tables, and date/time values |
 | `github.com/luminyra/codec/yaml` | Single-document YAML configuration files |
+| `github.com/luminyra/codec/msgpack` | MessagePack data with binary values and timestamp extensions |
+| `github.com/luminyra/codec/proto` | Protobuf messages in binary or JSON form |
+| `github.com/luminyra/codec/avro` | Avro records with explicit schemas and optional Confluent wire framing |
+| `github.com/luminyra/codec/parquet` | Parquet row slices and streaming columnar reports |
+
+Protobuf is a separate Go module because it builds on `google.golang.org/protobuf`. Every other format ships in the root module.
 
 <p align="center">
   <img src="https://images.luminyra.dev/luminyra/github/codec/cover.webp" alt="A colored-pencil drawing of a hand-cranked printing press feeding a sheet of paper between brass rollers." width="640">
 </p>
+
+Use `codec.NewRegistry(json.Lenient, msgpack.Codec)` to select a decoder from a Content-Type header. The first codec is the default. Lookup ignores case and media type parameters. Register one JSON variant per registry because both use `application/json`. Strict `json.Codec` catches unknown configuration fields. `json.Lenient` accepts additional fields when an event producer updates its schema.
 
 ## Read and write a configuration
 
@@ -47,9 +55,28 @@ For layered configuration with `github.com/luminyra/conf`, pass the same functio
   <a href="https://images.luminyra.dev/luminyra/github/codec/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/codec/demo.webp" alt="JSON, TOML and YAML each store the timeout as the string 30s. Unmarshal reads it into a Go time.Duration and Marshal writes it back to the chosen format." width="760"></a>
 </p>
 
+## Messages and reports
+
+- `msgpack.Codec` reads and writes tagged structs, byte slices, binary extensions and timestamp extensions. Unknown struct fields are skipped on read.
+- `proto.Codec` preserves unknown binary fields. `proto.JSON` discards unknown JSON fields and uses the distinct media type `application/x-protobuf+json`. Pass a Protobuf message pointer to either codec.
+
+### Avro
+
+`avro.New` takes the writer schema in `Config.Schema`. Set `ReaderSchema` when a reader expects different fields or defaults. A nonzero `SchemaID` adds a Confluent header and checks the ID on read. The package supports all Avro primitives, records, enums, arrays, maps, unions and fixed values, including recursive named types.
+
+Use a struct with `avro` tags or a string-keyed map for a record. A pointer can represent a union with null. Dates and timestamps map to `time.Time`, times of day to `time.Duration`, decimals to `big.Rat` and string-backed UUIDs to `string`. Decoding accepts up to 10,000 entries per map.
+
+### Parquet
+
+`parquet.Codec` writes a slice of flat structs as a complete file and reads into a pointer to a row slice. Pointer fields represent nullable columns. A `time.Time` field stores a UTC timestamp in microseconds by default. Add `timestamp(millisecond)`, `timestamp(nanosecond)` or `date` to its `parquet` tag to change the representation.
+
+For large exports, create a writer with `parquet.NewWriter[T]`, pass successive slices to `Write`, then call `Close` to flush the last row group and file footer. The default row group holds 131,072 rows. `WriterConfig.Compression` defaults to `parquet.Snappy` and also accepts `parquet.Gzip` and `parquet.Uncompressed`.
+
+`parquet.NewReader[T]` takes an `io.ReaderAt` and the file size. It reads selected columns by name from version 1 and 2 data pages, including dictionary, RLE, delta and byte-stream-split encodings and legacy INT96 timestamps. Requesting a nested or repeated column, or reading a column compressed with Zstandard, returns an error.
+
 ## Encoding behavior
 
-- All three packages encode a `time.Duration` as a string such as `"30s"`. Pass a pointer to the original Go type to recover typed values when reading.
+- The three configuration packages encode a `time.Duration` as a string such as `"30s"`. Pass a pointer to the original Go type to recover typed values when reading.
 - TOML and YAML sort mapping keys. They use the same field names and tags in both directions. Use `-` to skip a field or `,omitempty` to omit an empty field. When multiple fields map to the same key, the shallowest field takes precedence. A tie at that depth returns a marshal error.
 - TOML and YAML write `[]byte` as UTF-8 text. A value implementing `encoding.TextMarshaler` can provide its own text, and `encoding.TextUnmarshaler` reads it back. TOML writes a `time.Time` as an offset date-time.
 - TOML requires a table at the root and has no null value. Use `omitempty` on an optional pointer field to leave it out. Integers outside the signed 64-bit range return an error.
@@ -72,4 +99,4 @@ Implicit mapping keys must fit on one line within 1,024 Unicode characters, incl
 
 ## Development
 
-Run `make examples` for executable examples of all three formats. Run `GOWORK=off make check` for formatting, module metadata, vet, race tests and the 95% statement coverage check.
+Run `make examples` for executable configuration and data examples. Run `GOWORK=off make check` for formatting, module metadata, vet, race tests and the 95% statement coverage check.
