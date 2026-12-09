@@ -1,5 +1,7 @@
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
+github.com/luminyra/codec v0.2.0 h1:uHrNvKkOI9KWKhM9bkdtwJmzDiguhBg6Jjv19RH1C5s=
+github.com/luminyra/codec v0.2.0/go.mod h1:zM785J7GYlFIKpQ6eVeegKYUXNlXh3mSYKzNy8YV+L4=
 github.com/luminyra/errs v0.1.0 h1:HMBFRZWBA+2x3ELMNsvK6Eavsyw4XXL0j07QuobWkP0=
 github.com/luminyra/errs v0.1.0/go.mod h1:pRhRWQl+m3AOB/Z6OMiaKUYE9e4nETwJUPhWcsCWf9c=
 google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=

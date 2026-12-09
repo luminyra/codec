@@ -22,18 +22,14 @@ fmt: ## Format all Go files
 fmt-check: ## Check formatting
 	@files="$$(gofmt -l .)"; if [ -n "$$files" ]; then echo "$$files"; exit 1; fi
 
-# go mod tidy resolves modules independently of go.work. During workspace
-# development, verify the submodules against the same local root as the tests.
+ifeq ($(GOWORK),off)
+TIDY = $(GO) mod tidy -diff
+else
+TIDY = python3 "$(CURDIR)/scripts/check-tidy.py" "$(GO)"
+endif
+
 tidy: ## Verify dependencies and checksums in each module
-	@set -eu; root=$$(pwd); tmp=$$(mktemp -d); trap 'rm -r "$$tmp"' EXIT; \
-	for module in $(MODULES); do (cd "$$module"; \
-		if [ "$$module" = . ] || [ "$(GOWORK)" = off ]; then \
-			$(GO) mod tidy -diff; \
-		else \
-			cp go.mod "$$tmp/check.mod"; cp go.sum "$$tmp/check.sum"; \
-			GOWORK=off $(GO) mod edit -modfile="$$tmp/check.mod" "-replace=github.com/luminyra/codec@v0.2.0=$$root"; \
-			GOWORK=off $(GO) mod tidy -modfile="$$tmp/check.mod" -diff; \
-		fi); done
+	$(call in_modules,$(TIDY))
 
 vet: ## Run static analysis
 	$(call in_modules,$(GO) vet ./...)
