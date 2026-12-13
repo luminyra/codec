@@ -15,6 +15,7 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 - Added `avro.Config.MaxCollection`, the item limit for arrays whose items occupy no bytes. Zero keeps 10,000.
 - Added `codec.New`, which adapts a content type and a pair of marshal and unmarshal functions to `codec.Codec`.
 - Added `codec.Decode[T]`, which decodes into a new `T` and returns it. For a pointer type it allocates the value it points to.
+- Added `parquet.Reader.All`, an iterator over the remaining rows. It yields an error once and stops, and closes the reader when the loop ends or breaks.
 - Added `avro.Union`, which names a union branch explicitly. As a value to encode it takes precedence over the automatic choice; as a decoding target it reports the branch read in `Type`.
 
 ### Changed

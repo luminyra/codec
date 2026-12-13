@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"reflect"
 
 	"github.com/luminyra/codec"
@@ -209,6 +210,33 @@ func (r *Reader[T]) Read(rows []T) (int, error) {
 	}
 	n, err := r.rows.read(reflect.ValueOf(rows))
 	return n, classify(err)
+}
+
+// All returns an iterator over the remaining rows, read in batches. An error
+// ends the iteration after a pair of the zero row and the error; io.EOF ends
+// it without one. The iterator closes the reader when it ends, including when
+// the loop body breaks early, so the reader serves a single iteration.
+func (r *Reader[T]) All() iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		defer r.Close()
+		batch := make([]T, 256)
+		for {
+			n, err := r.Read(batch)
+			for _, row := range batch[:n] {
+				if !yield(row, nil) {
+					return
+				}
+			}
+			if err == io.EOF {
+				return
+			}
+			if err != nil {
+				var zero T
+				yield(zero, err)
+				return
+			}
+		}
+	}
 }
 
 // Close releases the reader's resources; Read then returns an error. The

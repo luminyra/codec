@@ -48,3 +48,27 @@ func ExampleNewWriter() {
 	// 101 3
 	// 102 1
 }
+
+func ExampleReader_All() {
+	type orderRow struct {
+		ID    int64 `parquet:"order_id"`
+		Units int32 `parquet:"units"`
+	}
+	file, err := parquet.Codec.Marshal([]orderRow{{101, 3}, {102, 1}})
+	if err != nil {
+		panic(err)
+	}
+	r, err := parquet.NewReader[orderRow](bytes.NewReader(file), int64(len(file)))
+	if err != nil {
+		panic(err)
+	}
+	for row, err := range r.All() {
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println(row.ID, row.Units)
+	}
+	// Output:
+	// 101 3
+	// 102 1
+}

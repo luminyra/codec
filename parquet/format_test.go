@@ -647,3 +647,98 @@ func TestNanosecondRange(t *testing.T) {
 		t.Fatalf("round trip = %+v, %v", out, err)
 	}
 }
+
+// toggleReader fails every read once fail is set.
+type toggleReader struct {
+	r    io.ReaderAt
+	fail *bool
+}
+
+func (t toggleReader) ReadAt(p []byte, off int64) (int, error) {
+	if *t.fail {
+		return 0, errDisk
+	}
+	return t.r.ReadAt(p, off)
+}
+
+func TestReaderAll(t *testing.T) {
+	var buf bytes.Buffer
+	w := newWriter[allTypes](t, &buf, parquet.WriterConfig{RowGroupSize: 300})
+	rows := sampleRows(700)
+	if _, err := w.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+	open := func(r io.ReaderAt) *parquet.Reader[allTypes] {
+		t.Helper()
+		pr, err := parquet.NewReader[allTypes](r, int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pr
+	}
+
+	r := open(bytes.NewReader(data))
+	var got []allTypes
+	for row, err := range r.All() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, row)
+	}
+	if !reflect.DeepEqual(got, rows) {
+		t.Fatalf("All read %d rows, want %d equal rows", len(got), len(rows))
+	}
+	if _, err := r.Read(make([]allTypes, 1)); err == nil {
+		t.Fatal("reader still open after All")
+	}
+
+	// Breaking out of the loop closes the reader.
+	r = open(bytes.NewReader(data))
+	n := 0
+	for _, err := range r.All() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n++; n == 10 {
+			break
+		}
+	}
+	if _, err := r.Read(make([]allTypes, 1)); err == nil {
+		t.Fatal("reader still open after break")
+	}
+
+	// An error ends the iteration after the rows read before it, here the
+	// first row group, which the reader holds in memory.
+	fail := false
+	r = open(toggleReader{bytes.NewReader(data), &fail})
+	n = 0
+	var last error
+	for row, err := range r.All() {
+		if err != nil {
+			if last != nil || !reflect.DeepEqual(row, allTypes{}) {
+				t.Fatalf("error pair %+v, %v after %v", row, err, last)
+			}
+			last = err
+			continue
+		}
+		n++
+		fail = true
+	}
+	if n != 300 || !errors.Is(last, errDisk) || errors.Is(last, codec.ErrMalformed) {
+		t.Fatalf("read %d rows, then %v", n, last)
+	}
+	// A closed reader yields a single error.
+	pairs := 0
+	for _, err := range r.All() {
+		if pairs++; err == nil {
+			t.Fatal("closed reader yielded a row")
+		}
+	}
+	if pairs != 1 {
+		t.Fatalf("closed reader yielded %d pairs", pairs)
+	}
+}
