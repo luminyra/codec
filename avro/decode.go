@@ -61,7 +61,17 @@ func matches(w, r *schema) bool {
 	return true
 }
 
+// readerBranch selects the branch of reader union r that resolves writer
+// schema w. A branch of the same type, and for named types the same full
+// name, wins over an earlier branch that matches only by promotion, short
+// name or alias, as in the Java implementation, so data written as b.Foo is
+// not read as a.Foo and a long is not promoted when the union has a long.
 func readerBranch(w, r *schema) (int, bool) {
+	for i, b := range r.branches {
+		if w.kind == b.kind && w.name == b.name && w.size == b.size {
+			return i, true
+		}
+	}
 	for i, b := range r.branches {
 		if matches(w, b) {
 			return i, true
@@ -250,6 +260,13 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 		}
 		if i < 0 || i >= int64(len(w.branches)) {
 			return nil, fmt.Errorf("avro: union branch %d out of range", i)
+		}
+		if r == w {
+			// Without a reader schema the writer's branch is the answer;
+			// resolving it again could pick an earlier promotable branch.
+			b := w.branches[i]
+			v, err := d.read(b, b, depth)
+			return unionValue{int(i), v}, err
 		}
 		w = w.branches[i]
 	}

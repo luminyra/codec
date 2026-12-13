@@ -325,7 +325,7 @@ func TestInvalidSchemaDefinitions(t *testing.T) {
 		`{"type":"record","name":"R","fields":[{"name":"a","type":"nope"}]}`,
 		`{"type":"record","name":"R","fields":[{"name":"a","type":"int","default":"x"}]}`,
 		`{"type":"record","name":"R","fields":[{"name":"a","type":"int","default":4294967296}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"a","type":["null","int"],"default":1}]}`,
+		`{"type":"record","name":"R","fields":[{"name":"a","type":["null","int"],"default":"x"}]}`,
 		`{"type":"record","name":"R","fields":[{"name":"a","type":"bytes","default":"Ā"}]}`,
 		`{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"record","name":"S","fields":[{"name":"b","type":"int"}]},"default":{}}]}`,
 		`[{"type":"record","name":"R","fields":[]},{"type":"record","name":"R","fields":[]}]`,
@@ -635,6 +635,96 @@ func TestStructFieldNames(t *testing.T) {
 	}
 }
 
+type A struct {
+	ID int64 `avro:"id"`
+}
+
+type B struct {
+	ID   int64  `avro:"id"`
+	Name string `avro:"name"`
+}
+
+type Foo struct {
+	Y int32 `avro:"y"`
+}
+
+// A union encodes a value in the branch of its own type before any other
+// branch that holds it without loss, and data written with a schema reads
+// back through the branch it was written in.
+func TestUnionBranches(t *testing.T) {
+	records := `[{"type":"record","name":"A","fields":[{"name":"id","type":"long"}]},
+		{"type":"record","name":"B","fields":[{"name":"id","type":"long"},{"name":"name","type":"string"}]}]`
+	foos := `[{"type":"record","name":"Foo","namespace":"a","fields":[{"name":"x","type":"int"}]},
+		{"type":"record","name":"Foo","namespace":"b","fields":[{"name":"y","type":"int"}]}]`
+	for _, tc := range []struct {
+		schema string
+		value  any
+		want   any
+	}{
+		{`["string","bytes"]`, []byte{1, 2, 0xff}, []byte{1, 2, 0xff}},
+		{`["bytes","string"]`, "s", "s"},
+		{`["long","int"]`, int32(5), 5},
+		{`["long","int"]`, int64(5), int64(5)},
+		{`["int","string"]`, int64(5), 5},
+		{`["float","double"]`, 0.1, 0.1},
+		{`["float","double"]`, float32(0.5), float32(0.5)},
+		{`["double","float"]`, float32(0.5), float32(0.5)},
+		{`["float","string"]`, 0.5, float32(0.5)},
+		{records, B{7, "bob"}, map[string]any{"id": int64(7), "name": "bob"}},
+		{records, A{7}, map[string]any{"id": int64(7)}},
+		{records, struct {
+			ID   int64  `avro:"id"`
+			Name string `avro:"name"`
+		}{7, "bob"}, map[string]any{"id": int64(7), "name": "bob"}},
+		{records, map[string]any{"id": 7, "name": "bob"}, map[string]any{"id": int64(7), "name": "bob"}},
+		{foos, Foo{3}, map[string]any{"y": 3}},
+	} {
+		for _, reader := range []string{"", tc.schema} {
+			c := mustCodec(t, avro.Config{Schema: tc.schema, ReaderSchema: reader})
+			wire, err := c.Marshal(tc.value)
+			if err != nil {
+				t.Fatalf("%s: Marshal(%#v): %v", tc.schema, tc.value, err)
+			}
+			var got any
+			if err := c.Unmarshal(wire, &got); err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s: %#v read back as %#v, %v", tc.schema, tc.value, got, err)
+			}
+		}
+	}
+	var raw []byte
+	c := codecFor(t, `["string","bytes"]`)
+	wire, _ := c.Marshal([]byte("x"))
+	if err := c.Unmarshal(wire, &raw); err != nil || string(raw) != "x" {
+		t.Fatalf("bytes branch into []byte = %q, %v", raw, err)
+	}
+	// A reader union prefers the branch of the writer's own type to one
+	// that matches by promotion.
+	promoted := mustCodec(t, avro.Config{Schema: `"int"`, ReaderSchema: `["long","int"]`})
+	wire, _ = promoted.Marshal(5)
+	var got any
+	if err := promoted.Unmarshal(wire, &got); err != nil || got != 5 {
+		t.Fatalf("int read through [long, int] = %#v, %v", got, err)
+	}
+	if _, err := codecFor(t, records).Marshal(struct{ Other int }{}); !errors.Is(err, codec.ErrUnsupportedType) {
+		t.Fatalf("struct of no branch: %v", err)
+	}
+}
+
+// A union field default may match any branch; the first that matches holds it.
+func TestUnionDefaults(t *testing.T) {
+	c := mustCodec(t, avro.Config{
+		Schema: `{"type":"record","name":"R","fields":[]}`,
+		ReaderSchema: `{"type":"record","name":"R","fields":[
+			{"name":"s","type":["null","string"],"default":"abc"},
+			{"name":"n","type":["string","null"],"default":null},
+			{"name":"f","type":["float","int"],"default":1}]}`,
+	})
+	var got map[string]any
+	if err := c.Unmarshal(nil, &got); err != nil || got["s"] != "abc" || got["n"] != nil || got["f"] != float32(1) {
+		t.Fatalf("defaults = %#v, %v", got, err)
+	}
+}
+
 // Decoding errors match codec.ErrMalformed and type errors
 // codec.ErrUnsupportedType, never both.
 func TestErrorClasses(t *testing.T) {
@@ -674,5 +764,102 @@ func TestDuplicateFieldNames(t *testing.T) {
 	}
 	if err := c.Unmarshal([]byte{2}, new(dup)); !errors.Is(err, codec.ErrUnsupportedType) || errors.Is(err, codec.ErrMalformed) {
 		t.Fatalf("Unmarshal = %v", err)
+	}
+}
+
+// A Union value selects its branch before the automatic rule, and decoding
+// into a Union reports the branch.
+func TestExplicitUnion(t *testing.T) {
+	schema := `["null","int","long","float","double","string",
+		{"type":"enum","name":"E","symbols":["A"]},
+		{"type":"record","name":"Rec","namespace":"ns","fields":[{"name":"a","type":"int"}]},
+		{"type":"long","logicalType":"timestamp-millis"}]`
+	if _, err := avro.New(avro.Config{Schema: schema}); err == nil {
+		t.Fatal("accepted two long branches")
+	}
+	schema = strings.Replace(schema, `,
+		{"type":"long","logicalType":"timestamp-millis"}`, "", 1)
+	c := codecFor(t, schema)
+	for _, tc := range []struct {
+		in   avro.Union
+		want avro.Union
+	}{
+		{avro.Union{Type: "long", Value: int32(5)}, avro.Union{Type: "long", Value: int64(5)}},
+		{avro.Union{Type: "int", Value: int64(5)}, avro.Union{Type: "int", Value: 5}},
+		{avro.Union{Type: "double", Value: float32(0.5)}, avro.Union{Type: "double", Value: 0.5}},
+		{avro.Union{Type: "string", Value: "A"}, avro.Union{Type: "string", Value: "A"}},
+		{avro.Union{Type: "E", Value: "A"}, avro.Union{Type: "E", Value: "A"}},
+		{avro.Union{Type: "Rec", Value: map[string]any{"a": 1}}, avro.Union{Type: "ns.Rec", Value: map[string]any{"a": 1}}},
+		{avro.Union{Type: "ns.Rec", Value: map[string]any{"a": 1}}, avro.Union{Type: "ns.Rec", Value: map[string]any{"a": 1}}},
+		{avro.Union{Type: "null"}, avro.Union{Type: "null"}},
+	} {
+		for _, in := range []any{tc.in, &tc.in} {
+			wire, err := c.Marshal(in)
+			if err != nil {
+				t.Fatalf("Marshal(%+v): %v", tc.in, err)
+			}
+			var got avro.Union
+			if err := c.Unmarshal(wire, &got); err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%+v read back as %+v, %v", tc.in, got, err)
+			}
+			ptr := &avro.Union{Type: "stale"}
+			if err := c.Unmarshal(wire, &ptr); err != nil || (tc.want.Type == "null") != (ptr == nil) || (ptr != nil && !reflect.DeepEqual(*ptr, tc.want)) {
+				t.Errorf("%+v read back as %+v, %v", tc.in, ptr, err)
+			}
+		}
+	}
+	// Without a Union the automatic rule applies.
+	wire, _ := c.Marshal("A")
+	var got avro.Union
+	if err := c.Unmarshal(wire, &got); err != nil || got.Type != "string" {
+		t.Fatalf("automatic branch %+v, %v", got, err)
+	}
+
+	// Union fields, and a Union for a schema that is not a union.
+	type event struct {
+		V avro.Union  `avro:"v"`
+		P *avro.Union `avro:"p"`
+		N avro.Union  `avro:"n"`
+	}
+	rec := codecFor(t, `{"type":"record","name":"event","fields":[
+		{"name":"v","type":["int","long"]},{"name":"p","type":["null","string"]},{"name":"n","type":"long"}]}`)
+	in := event{avro.Union{Type: "long", Value: 1}, &avro.Union{Type: "string", Value: "x"}, avro.Union{Type: "long", Value: 2}}
+	wire, err := rec.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out event
+	if err := rec.Unmarshal(wire, &out); err != nil || !reflect.DeepEqual(out, event{avro.Union{"long", int64(1)}, &avro.Union{"string", "x"}, avro.Union{"long", int64(2)}}) {
+		t.Fatalf("event read back as %+v, %v", out, err)
+	}
+
+	// Names that select no branch, or ambiguous ones, are errors.
+	foos := codecFor(t, `[{"type":"record","name":"Foo","namespace":"a","fields":[{"name":"x","type":"int"}]},
+		{"type":"record","name":"Foo","namespace":"b","fields":[{"name":"x","type":"int"}]}]`)
+	if _, err := foos.Marshal(avro.Union{Type: "b.Foo", Value: map[string]any{"x": 1}}); err != nil {
+		t.Fatal(err)
+	}
+	cycle := &avro.Union{Type: "long"}
+	cycle.Value = cycle
+	for _, tc := range []struct {
+		c     codec.Codec
+		value any
+	}{
+		{c, avro.Union{Type: "boolean", Value: true}},
+		{c, avro.Union{Type: "long", Value: "x"}},
+		{c, avro.Union{Type: "int"}},
+		{foos, avro.Union{Type: "Foo", Value: map[string]any{"x": 1}}},
+		{codecFor(t, `"long"`), avro.Union{Type: "int", Value: 1}},
+		{codecFor(t, `{"type":"fixed","name":"ns.F","size":1}`), avro.Union{Type: "G", Value: []byte{1}}},
+	} {
+		if _, err := tc.c.Marshal(tc.value); !errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("Marshal(%+v) = %v", tc.value, err)
+		}
+	}
+	if _, err := codecFor(t, `"long"`).Marshal(cycle); err == nil {
+		t.Error("encoded a Union that holds itself")
+	}
+	if _, err := codecFor(t, `{"type":"fixed","name":"ns.F","size":1}`).Marshal(avro.Union{Type: "F", Value: []byte{1}}); err != nil {
+		t.Error(err)
 	}
 }

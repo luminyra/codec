@@ -60,6 +60,9 @@ func (e *encoder) encode(s *schema, v reflect.Value, depth int) error {
 	if !ok || depth > limit.MaxDepth {
 		return errDepth
 	}
+	if v.Kind() == reflect.Struct && v.Type() == unionType {
+		return e.explicit(s, v, depth)
+	}
 	if s.kind == kindUnion {
 		return e.union(s, v, depth)
 	}
@@ -192,20 +195,32 @@ func byteSlice(v reflect.Value) ([]byte, bool) {
 	return nil, false
 }
 
-// union selects the first branch that accepts v: null for nil, otherwise the
-// first branch that encodes it without error.
+// union selects the branch for v: null for nil, otherwise a branch of v's own
+// type, then any other branch that holds v without loss. A [Union] value
+// selects its branch before this rule applies. Within each group the
+// schema order decides. Without the preference, ["float","double"] would
+// round a float64 to float32, and a record branch with fewer fields than the
+// struct would drop the rest.
 func (e *encoder) union(s *schema, v reflect.Value, depth int) error {
+	var order []int
+	for _, own := range []bool{true, false} {
+		for i, b := range s.branches {
+			if b.kind == kindNull {
+				if !v.IsValid() && own {
+					order = append(order, i)
+				}
+				continue
+			}
+			if v.IsValid() && ownBranch(b, v) == own && (own || lossless(b, v)) {
+				order = append(order, i)
+			}
+		}
+	}
 	var errs []error
-	for i, b := range s.branches {
-		if !v.IsValid() && b.kind != kindNull {
-			continue
-		}
-		if v.IsValid() && b.kind == kindNull {
-			continue
-		}
+	for _, i := range order {
 		mark := len(e.buf)
 		e.long(int64(i))
-		err := e.encode(b, v, depth)
+		err := e.encode(s.branches[i], v, depth)
 		if err == nil {
 			return nil
 		}
@@ -213,6 +228,75 @@ func (e *encoder) union(s *schema, v reflect.Value, depth int) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(append([]error{unsupported(s, v)}, errs...)...)
+}
+
+// ownBranch reports whether branch b is the natural schema of v's Go type:
+// a record named like the struct type, float for float32 and double for
+// float64, int for integers of up to 32 bits and long for wider ones, the
+// logical types of time.Time, time.Duration and big.Rat, and so on.
+func ownBranch(b *schema, v reflect.Value) bool {
+	switch v.Type() {
+	case timeType:
+		return b.logical == "date" || strings.Contains(b.logical, "timestamp-")
+	case durationType:
+		return b.logical == "time-millis" || b.logical == "time-micros"
+	case ratType:
+		return b.logical == "decimal"
+	}
+	k := v.Kind()
+	switch b.kind {
+	case kindBoolean:
+		return k == reflect.Bool
+	case kindInt:
+		return k == reflect.Int8 || k == reflect.Int16 || k == reflect.Int32 || k == reflect.Uint8 || k == reflect.Uint16
+	case kindLong:
+		return k == reflect.Int || k == reflect.Int64 || k == reflect.Uint || k == reflect.Uint32 || k == reflect.Uint64
+	case kindFloat:
+		return k == reflect.Float32
+	case kindDouble:
+		return k == reflect.Float64
+	case kindString:
+		return k == reflect.String
+	case kindEnum:
+		return k == reflect.String && slices.Contains(b.symbols, v.String())
+	case kindBytes:
+		return k == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8
+	case kindFixed:
+		return k == reflect.Array && v.Type().Elem().Kind() == reflect.Uint8 && v.Len() == b.size
+	case kindRecord:
+		return k == reflect.Struct && v.Type().Name() == shortName(b.name)
+	case kindArray:
+		return (k == reflect.Slice || k == reflect.Array) && v.Type().Elem().Kind() != reflect.Uint8
+	case kindMap:
+		return k == reflect.Map
+	}
+	return false
+}
+
+// lossless reports whether branch b can hold v without rounding or dropping
+// data, where encoding alone would not fail: a float branch holds a float64
+// only if float32 represents it, and a record holds a struct or map only if
+// the record has a field for each of its fields or keys.
+func lossless(b *schema, v reflect.Value) bool {
+	switch {
+	case b.kind == kindFloat && v.CanFloat():
+		f := v.Float()
+		return float64(float32(f)) == f || f != f
+	case b.kind == kindRecord && v.Kind() == reflect.Struct:
+		index, _ := fieldsOf(v.Type()) // encoding reports the error
+		for name := range index {
+			if !slices.ContainsFunc(b.fields, func(f *field) bool { return f.name == name }) {
+				return false
+			}
+		}
+	case b.kind == kindRecord && v.Kind() == reflect.Map && v.Type().Key().Kind() == reflect.String:
+		for it := v.MapRange(); it.Next(); {
+			if !slices.ContainsFunc(b.fields, func(f *field) bool { return f.name == it.Key().String() }) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (e *encoder) record(s *schema, v reflect.Value, depth int) error {

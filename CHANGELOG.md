@@ -9,10 +9,13 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 - Added `codec.ErrMalformed`, with the machine-readable code `CODEC_MALFORMED`. Every decoding error of the formats in this repository now matches either `ErrMalformed` (invalid or truncated input, a value that does not fit its field, input beyond a decoding limit) or `ErrUnsupportedType` (a Go type the format cannot hold, or a target that is not a non-nil pointer), so a consumer can tell bad data from programming errors with `errors.Is`. Only failures of the `io.ReaderAt` behind a Parquet reader match neither.
 - Added `codec.New`, which adapts a content type and a pair of marshal and unmarshal functions to `codec.Codec`.
 - Added `codec.Decode[T]`, which decodes into a new `T` and returns it. For a pointer type it allocates the value it points to.
+- Added `avro.Union`, which names a union branch explicitly. As a value to encode it takes precedence over the automatic choice; as a decoding target it reports the branch read in `Type`.
 
 ### Changed
 
 - `codec.ErrUnsupportedType` is created with `errs.Sentinel`, so it no longer records the stack and time of package initialization.
+- **Behavior change:** Avro unions encode a value in the branch of its own Go type first (`double` for `float64`, `long` for `int64`, the record named like the struct, `bytes` for `[]byte`), then in the first branch that holds it without loss. Previously the first branch that accepted the value won, which rounded a `float64` to `float` and dropped struct fields missing from an earlier record branch. Decoding without a reader schema uses the branch the data was written in, and a reader union prefers a branch of the writer's type and full name to an earlier one that matches by promotion or short name.
+- Avro union field defaults may match any branch, as Avro 1.12 specifies; the first branch that matches holds the default.
 - TOML and YAML errors start with `toml:` and `yaml:` like those of the other formats. Avro type errors when encoding now end with `codec: unsupported type`.
 - proto: decoding errors match `codec.ErrMalformed`, which requires the next root release. The module no longer imports an internal package of the root module, so a later root release cannot break a released proto version.
 - MessagePack caches the fields of each struct type. TOML and YAML cache them too, which halves the time of decoding into structs.

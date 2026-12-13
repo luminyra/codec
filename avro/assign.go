@@ -110,6 +110,10 @@ func assign(s *schema, v any, dst reflect.Value, depth int) error {
 	if depth > limit.MaxDepth {
 		return errDepth
 	}
+	if k := dst.Kind(); (k == reflect.Struct || k == reflect.Pointer) && (dst.Type() == unionType || dst.Type() == unionPtrType) {
+		assignUnion(s, v, dst)
+		return nil
+	}
 	if u, ok := v.(unionValue); ok {
 		return assign(s.branches[u.index], u.value, dst, depth)
 	}

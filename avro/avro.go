@@ -6,6 +6,8 @@
 // map to time.Time (date and timestamps), time.Duration (time of day) and
 // big.Rat (decimal). Decoding into an interface yields map[string]any for
 // records and maps, []any for arrays, int for int and int64 for long.
+// Encoding picks a union branch by the value's Go type; a [Union] names the
+// branch explicitly and, as a decoding target, reports the branch read.
 //
 // Decoding accepts up to 10,000 entries in each Avro map. Records, arrays
 // and maps nest up to 512 levels when decoding and encoding, which also stops

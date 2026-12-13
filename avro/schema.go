@@ -480,11 +480,18 @@ func defaultValue(s *schema, raw any) (any, error) {
 			return out, nil
 		}
 	case kindUnion:
-		v, err := defaultValue(s.branches[0], raw)
-		if err != nil {
-			return nil, err
+		// The default belongs to the first branch it matches (Avro 1.12).
+		var first error
+		for i, b := range s.branches {
+			v, err := defaultValue(b, raw)
+			if err == nil {
+				return unionValue{i, v}, nil
+			}
+			if first == nil {
+				first = err
+			}
 		}
-		return unionValue{0, v}, nil
+		return nil, first
 	}
 	return nil, fmt.Errorf("%v is not a valid %s", raw, s.display())
 }
