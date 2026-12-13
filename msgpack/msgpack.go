@@ -2,6 +2,7 @@
 package msgpack
 
 import (
+	"bytes"
 	"encoding"
 	"errors"
 	"fmt"
@@ -23,6 +24,8 @@ var Codec = codec.New("application/vnd.msgpack", Marshal, Unmarshal)
 // timestamp, a time.Duration is an int64 nanosecond count, and byte slices
 // and values implementing encoding.BinaryMarshaler use the binary format.
 // For a user extension, pass an anonymous struct{ Type int8; Data []byte }.
+// Map entries are sorted by their encoded keys, so equal values always
+// encode to the same bytes.
 func Marshal(v any) ([]byte, error) {
 	var out output
 	if err := out.value(reflect.ValueOf(v), 0); err != nil {
@@ -125,11 +128,24 @@ func (out *output) value(v reflect.Value, depth int) error {
 		if err := out.header(v.Len(), 0x80, 16, 0xde); err != nil {
 			return err
 		}
+		// Entries are written in the order of their encoded keys, so equal
+		// maps encode to equal bytes.
+		type entry struct {
+			key   output
+			value reflect.Value
+		}
+		entries := make([]entry, 0, v.Len())
 		for it := v.MapRange(); it.Next(); {
-			if err := out.value(it.Key(), depth+1); err != nil {
+			var key output
+			if err := key.value(it.Key(), depth+1); err != nil {
 				return err
 			}
-			if err := out.value(it.Value(), depth+1); err != nil {
+			entries = append(entries, entry{key, it.Value()})
+		}
+		slices.SortFunc(entries, func(a, b entry) int { return bytes.Compare(a.key, b.key) })
+		for _, e := range entries {
+			*out = append(*out, e.key...)
+			if err := out.value(e.value, depth+1); err != nil {
 				return err
 			}
 		}

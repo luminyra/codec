@@ -23,6 +23,7 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 - MessagePack caches the fields of each struct type. TOML and YAML cache them too, which halves the time of decoding into structs.
 - MessagePack, TOML, YAML, Avro and Parquet share one parser for struct tags, so names, `-`, options and duplicate fields follow the same rules in each format. The rules themselves are unchanged.
 - Avro parses schemas with `encoding/json/jsontext`, like the rest of the module. A schema object with a duplicate member name, or invalid UTF-8, is now rejected.
+- MessagePack writes map entries in the order of their encoded keys, so equal values always encode to the same bytes, which suits deduplication by payload.
 
 ### Fixed
 

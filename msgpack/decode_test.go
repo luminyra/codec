@@ -174,3 +174,27 @@ func TestIntegerConversions(t *testing.T) {
 		}
 	}
 }
+
+// Equal maps encode to equal bytes, with entries in the order of their keys.
+func TestDeterministicMaps(t *testing.T) {
+	m := map[string]int{}
+	for i := range 64 {
+		m[string(rune('a'+i%26))+string(rune('a'+i/26))] = i
+	}
+	first, err := Marshal(map[string]any{"m": m, "n": map[int]bool{3: true, -1: false, 200: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		again, err := Marshal(map[string]any{"n": map[int]bool{200: true, -1: false, 3: true}, "m": m})
+		if err != nil || !bytes.Equal(again, first) {
+			t.Fatalf("encoding changed: %x, %v", again, err)
+		}
+	}
+	if wire, _ := Marshal(map[string]int{"b": 2, "a": 1}); hex.EncodeToString(wire) != "82a16101a16202" {
+		t.Fatalf("sorted map = %x", wire)
+	}
+	if _, err := Marshal(map[any]int{make(chan int): 1}); !errors.Is(err, codec.ErrUnsupportedType) {
+		t.Fatalf("channel key = %v", err)
+	}
+}
