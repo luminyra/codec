@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+Released as `v0.3.0` and `proto/v0.1.1`.
+
 This release requires a version of Luminyra errs with `errs.Sentinel`.
 
 ### Breaking
@@ -30,7 +34,7 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 - JSON `null` sets a `time.Duration` field to zero instead of returning an error.
 - TOML and YAML errors start with `toml:` and `yaml:` like those of the other formats. Avro type errors when encoding now end with `codec: unsupported type`.
 - `parquet.Codec.Marshal` accepts a pointer to a slice, as `Unmarshal` requires one.
-- proto: decoding errors match `codec.ErrMalformed`, which requires the next root release. The module no longer imports an internal package of the root module, so a later root release cannot break a released proto version.
+- proto: decoding errors match `codec.ErrMalformed`, which requires codec v0.3.0. The module no longer imports an internal package of the root module, so a later root release cannot break a released proto version.
 - MessagePack caches the fields of each struct type. TOML and YAML cache them too, which halves the time of decoding into structs.
 - MessagePack, TOML, YAML, Avro and Parquet share one parser for struct tags, so names, `-`, options and duplicate fields follow the same rules in each format. The rules themselves are unchanged.
 - Avro parses schemas with `encoding/json/jsontext`, like the rest of the module. A schema object with a duplicate member name, or invalid UTF-8, is now rejected.
