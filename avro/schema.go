@@ -2,10 +2,12 @@ package avro
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/luminyra/fp"
@@ -84,17 +86,69 @@ type parser struct {
 }
 
 func parse(text string) (*schema, error) {
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.UseNumber()
-	var raw any
-	if err := dec.Decode(&raw); err != nil {
+	dec := jsontext.NewDecoder(strings.NewReader(text))
+	raw, err := readJSON(dec)
+	if err != nil {
 		return nil, errors.New("expected an Avro schema in JSON")
 	}
-	if dec.More() {
+	if _, err := dec.ReadToken(); err != io.EOF {
 		return nil, errors.New("expected a single Avro schema in JSON")
 	}
 	p := parser{names: map[string]*schema{}}
 	return p.parse(raw, "")
+}
+
+// number is a JSON number with its original digits, so integer defaults
+// keep their precision.
+type number string
+
+func (n number) Int64() (int64, error)     { return strconv.ParseInt(string(n), 10, 64) }
+func (n number) Float64() (float64, error) { return strconv.ParseFloat(string(n), 64) }
+
+// readJSON reads one JSON value as nil, bool, number, string, []any or
+// map[string]any. Object names must be unique.
+func readJSON(dec *jsontext.Decoder) (any, error) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return nil, err
+	}
+	switch tok.Kind() {
+	case 'n':
+		return nil, nil
+	case 'f', 't':
+		return tok.Bool(), nil
+	case '"':
+		return tok.String(), nil
+	case '0':
+		return number(tok.String()), nil
+	case '[':
+		list := []any{}
+		for dec.PeekKind() != ']' {
+			v, err := readJSON(dec)
+			if err != nil {
+				return nil, err
+			}
+			list = append(list, v)
+		}
+		_, err := dec.ReadToken()
+		return list, err
+	default: // '{'; the decoder rejects a closing delimiter here
+		obj := map[string]any{}
+		for dec.PeekKind() != '}' {
+			tok, err := dec.ReadToken()
+			if err != nil {
+				return nil, err
+			}
+			name := tok.String()
+			v, err := readJSON(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj[name] = v
+		}
+		_, err := dec.ReadToken()
+		return obj, err
+	}
 }
 
 func (p *parser) parse(raw any, namespace string) (*schema, error) {
@@ -342,7 +396,7 @@ func (p *parser) fixed(obj map[string]any, namespace string) (*schema, error) {
 }
 
 func intAttr(obj map[string]any, key string) (int, bool) {
-	n, ok := obj[key].(json.Number)
+	n, ok := obj[key].(number)
 	if !ok {
 		return 0, false
 	}
@@ -399,19 +453,19 @@ func defaultValue(s *schema, raw any) (any, error) {
 			return b, nil
 		}
 	case kindInt:
-		if n, ok := raw.(json.Number); ok {
+		if n, ok := raw.(number); ok {
 			if v, err := n.Int64(); err == nil && v == int64(int32(v)) {
 				return int32(v), nil
 			}
 		}
 	case kindLong:
-		if n, ok := raw.(json.Number); ok {
+		if n, ok := raw.(number); ok {
 			if v, err := n.Int64(); err == nil {
 				return v, nil
 			}
 		}
 	case kindFloat, kindDouble:
-		if n, ok := raw.(json.Number); ok {
+		if n, ok := raw.(number); ok {
 			if v, err := n.Float64(); err == nil {
 				if s.kind == kindFloat {
 					return float32(v), nil

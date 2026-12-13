@@ -132,28 +132,50 @@ func TestConcurrentCodec(t *testing.T) {
 	workers.Wait()
 }
 
-func TestMapEntryLimit(t *testing.T) {
+// Maps of any size round-trip, since each entry occupies input bytes. Only
+// arrays of zero-width items have a count limit, applied in both directions.
+func TestCollectionLimits(t *testing.T) {
 	c := mustCodec(t, avro.Config{Schema: `{"type":"map","values":"long"}`})
-	orderCounts := make(map[string]int64, 10_001)
-	for i := range 10_000 {
+	orderCounts := make(map[string]int64, 20_000)
+	for i := range 20_000 {
 		orderCounts[strconv.Itoa(i)] = int64(i)
 	}
-	for _, atLimit := range []bool{true, false} {
-		if !atLimit {
-			orderCounts["extra"] = 1
-		}
-		wire, err := c.Marshal(orderCounts)
+	wire, err := c.Marshal(orderCounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]int64
+	if err := c.Unmarshal(wire, &got); err != nil || len(got) != len(orderCounts) {
+		t.Fatalf("map of 20,000 entries: %d entries, %v", len(got), err)
+	}
+	// A block may not claim more entries than bytes remain.
+	if err := c.Unmarshal([]byte{0xfe, 0xff, 0x03, 0}, &got); !errors.Is(err, codec.ErrMalformed) || !strings.Contains(err.Error(), "exceeds the input") {
+		t.Fatalf("oversized map block: %v", err)
+	}
+
+	for _, tc := range []struct{ max, items int }{{0, 10_000}, {3, 3}} {
+		nulls := mustCodec(t, avro.Config{Schema: `{"type":"array","items":"null"}`, MaxCollection: tc.max})
+		wire, err := nulls.Marshal(make([]any, tc.items))
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got map[string]int64
-		err = c.Unmarshal(wire, &got)
-		if atLimit && (err != nil || len(got) != len(orderCounts)) {
-			t.Fatalf("map at limit: %d entries, %v", len(got), err)
+		var items []any
+		if err := nulls.Unmarshal(wire, &items); err != nil || len(items) != tc.items {
+			t.Fatalf("%d nulls: %d, %v", tc.items, len(items), err)
 		}
-		if !atLimit && err == nil {
-			t.Fatal("accepted a map with more than 10,000 entries")
+		if _, err := nulls.Marshal(make([]any, tc.items+1)); err == nil || !strings.Contains(err.Error(), "limit") {
+			t.Fatalf("encoded %d nulls: %v", tc.items+1, err)
 		}
+		over := append([]byte{byte(2 * (tc.items + 1))}, 0)
+		if tc.items+1 > 63 {
+			over = []byte{0xa2, 0x9c, 0x01, 0} // 10,001 items
+		}
+		if err := nulls.Unmarshal(over, &items); !errors.Is(err, codec.ErrMalformed) || !strings.Contains(err.Error(), "limit") {
+			t.Fatalf("decoded %d nulls: %v", tc.items+1, err)
+		}
+	}
+	if _, err := avro.New(avro.Config{Schema: `"null"`, MaxCollection: -1}); err == nil {
+		t.Fatal("accepted a negative MaxCollection")
 	}
 }
 

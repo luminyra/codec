@@ -9,11 +9,11 @@
 // Encoding picks a union branch by the value's Go type; a [Union] names the
 // branch explicitly and, as a decoding target, reports the branch read.
 //
-// Decoding accepts up to 10,000 entries in each Avro map. Records, arrays
-// and maps nest up to 512 levels when decoding and encoding, which also stops
-// a cyclic Go value with an error. Decoding errors match
-// [codec.ErrMalformed], and a Go type that the schema cannot hold matches
-// [codec.ErrUnsupportedType].
+// An array whose items occupy no bytes, such as an array of null, holds up
+// to Config.MaxCollection items in both directions. Records, arrays and maps
+// nest up to 512 levels when decoding and encoding, which also stops a cyclic
+// Go value with an error. Decoding errors match [codec.ErrMalformed], and a
+// Go type that the schema cannot hold matches [codec.ErrUnsupportedType].
 package avro
 
 import (
@@ -39,12 +39,17 @@ type Config struct {
 	ReaderSchema string
 	// SchemaID is the writer ID in the five-byte Confluent header. Zero uses raw binary.
 	SchemaID int
+	// MaxCollection bounds the items of an array whose items occupy no
+	// bytes, which input could otherwise repeat without end. Encoding a
+	// longer array returns an error as well. Zero uses 10,000.
+	MaxCollection int
 }
 
 type avroCodec struct {
-	writer *schema
-	reader *schema
-	id     uint32
+	writer        *schema
+	reader        *schema
+	id            uint32
+	maxCollection int
 }
 
 // New parses the schemas, validates their compatibility, and returns a codec
@@ -55,6 +60,12 @@ type avroCodec struct {
 func New(cfg Config) (codec.Codec, error) {
 	if cfg.SchemaID < 0 || uint64(cfg.SchemaID) > math.MaxUint32 {
 		return nil, fmt.Errorf("avro: schema ID %d is outside the uint32 range", cfg.SchemaID)
+	}
+	if cfg.MaxCollection < 0 {
+		return nil, errors.New("avro: MaxCollection must be non-negative")
+	}
+	if cfg.MaxCollection == 0 {
+		cfg.MaxCollection = defaultMaxCollection
 	}
 	// Each schema is parsed on its own. Names in a different version of the
 	// same record never affect reference resolution in this one.
@@ -71,13 +82,13 @@ func New(cfg Config) (codec.Codec, error) {
 			return nil, fmt.Errorf("avro: incompatible reader schema: %w", err)
 		}
 	}
-	return &avroCodec{writer, reader, uint32(cfg.SchemaID)}, nil
+	return &avroCodec{writer, reader, uint32(cfg.SchemaID), cfg.MaxCollection}, nil
 }
 
 func (c *avroCodec) ContentType() string { return "application/avro" }
 
 func (c *avroCodec) Marshal(v any) ([]byte, error) {
-	e := encoder{}
+	e := encoder{maxCollection: c.maxCollection}
 	if c.id != 0 {
 		e.buf = binary.BigEndian.AppendUint32([]byte{0}, c.id)
 	}
@@ -108,7 +119,7 @@ func (c *avroCodec) unmarshal(data []byte, dst reflect.Value) error {
 		}
 		data = data[5:]
 	}
-	d := decoder{data: data}
+	d := decoder{data: data, maxCollection: c.maxCollection}
 	generic, err := d.read(c.writer, c.reader, 0)
 	if err != nil {
 		return err

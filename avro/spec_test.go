@@ -335,6 +335,8 @@ func TestInvalidSchemaDefinitions(t *testing.T) {
 		`{"type":"fixed","name":"F"}`, `{"type":"fixed","name":"F","size":-1}`, `{"type":"fixed","name":"F","size":1.5}`,
 		`{"type":"array"}`, `{"type":"map"}`, `{"type":"nope"}`,
 		`{"type":"array","items":{"type":"enum","name":"E","symbols":["A"]}},"E"`,
+		``, `{"type":"int"`, `{"type":"int",}`, `{"type":"int","type":"long"}`, `["int",`, `["int" "long"]`, `{"type"`,
+		`{"type":"record","name":"R","fields":[{"name":"a","type":"long","default":9223372036854775808}]}`,
 	} {
 		if _, err := avro.New(avro.Config{Schema: s}); err == nil {
 			t.Errorf("accepted %s", s)
@@ -490,6 +492,8 @@ func FuzzUnmarshal(f *testing.F) {
 	}
 	f.Add(seed)
 	f.Add([]byte{})
+	f.Add(seed[:len(seed)/2])
+	f.Add([]byte{0x02, 0x80, 0x80, 0x80, 0x80, 0x10})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var v any
 		if c.Unmarshal(data, &v) != nil {
@@ -707,6 +711,29 @@ func TestUnionBranches(t *testing.T) {
 	}
 	if _, err := codecFor(t, records).Marshal(struct{ Other int }{}); !errors.Is(err, codec.ErrUnsupportedType) {
 		t.Fatalf("struct of no branch: %v", err)
+	}
+}
+
+// Logical values outside the range of their encoding return an error instead
+// of writing data that cannot be read back or a different instant.
+func TestLogicalRanges(t *testing.T) {
+	for _, tc := range []struct {
+		schema string
+		value  any
+	}{
+		{`{"type":"int","logicalType":"time-millis"}`, 720 * time.Hour},
+		{`{"type":"long","logicalType":"timestamp-nanos"}`, time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{`{"type":"long","logicalType":"local-timestamp-nanos"}`, time.Time{}},
+	} {
+		if _, err := codecFor(t, tc.schema).Marshal(tc.value); err == nil || !strings.Contains(err.Error(), "range") {
+			t.Errorf("%s accepted %v: %v", tc.schema, tc.value, err)
+		}
+	}
+	c := codecFor(t, `{"type":"int","logicalType":"time-millis"}`)
+	wire, err := c.Marshal(24 * time.Hour)
+	var d time.Duration
+	if err != nil || c.Unmarshal(wire, &d) != nil || d != 24*time.Hour {
+		t.Fatalf("time-millis round trip = %v, %v", d, err)
 	}
 }
 

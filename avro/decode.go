@@ -10,10 +10,11 @@ import (
 	"github.com/luminyra/codec/internal/limit"
 )
 
-// maxCollection bounds the entries in one decoded map, and in one array whose
-// items may occupy zero bytes, so a few bytes of input cannot demand an
-// arbitrarily large allocation or loop.
-const maxCollection = 10_000
+// defaultMaxCollection bounds the items of an array whose items may occupy
+// zero bytes, so a few bytes of input cannot demand an arbitrarily large
+// allocation or loop. Other arrays and maps are bounded by the input, since
+// each item or key occupies at least one byte.
+const defaultMaxCollection = 10_000
 
 // unionValue is the generic representation of a union datum: the index of the
 // reader branch and the value decoded for it.
@@ -150,8 +151,9 @@ func compatible(w, r *schema, seen map[[2]*schema]bool) error {
 }
 
 type decoder struct {
-	data []byte
-	pos  int
+	data          []byte
+	pos           int
+	maxCollection int // items of an array of zero-width items
 }
 
 var (
@@ -376,7 +378,7 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 	case kindArray:
 		limit := int64(-1)
 		if zeroWidth(w.items, map[*schema]bool{}) {
-			limit = maxCollection
+			limit = int64(d.maxCollection)
 		}
 		var out []any
 		for {
@@ -387,8 +389,11 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 			if n == 0 {
 				return out, nil
 			}
-			if (limit < 0 && n > int64(d.remaining())) || (limit >= 0 && int64(len(out))+n > limit) {
+			if limit < 0 && n > int64(d.remaining()) {
 				return nil, fmt.Errorf("avro: array block of %d items exceeds the input", n)
+			}
+			if limit >= 0 && int64(len(out))+n > limit {
+				return nil, fmt.Errorf("avro: array of zero-width items exceeds the limit of %d items", limit)
 			}
 			for range n {
 				v, err := d.read(w.items, r.items, depth+1)
@@ -408,8 +413,8 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 			if n == 0 {
 				return out, nil
 			}
-			if int64(len(out))+n > maxCollection {
-				return nil, fmt.Errorf("avro: map exceeds %d entries", maxCollection)
+			if n > int64(d.remaining()) {
+				return nil, fmt.Errorf("avro: map block of %d entries exceeds the input", n)
 			}
 			for range n {
 				k, err := d.bytes()

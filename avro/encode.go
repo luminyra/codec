@@ -14,7 +14,10 @@ import (
 	"github.com/luminyra/codec/internal/limit"
 )
 
-type encoder struct{ buf []byte }
+type encoder struct {
+	buf           []byte
+	maxCollection int // items of an array of zero-width items
+}
 
 func (e *encoder) long(v int64) {
 	u := uint64(v<<1) ^ uint64(v>>63)
@@ -134,6 +137,9 @@ func (e *encoder) encode(s *schema, v reflect.Value, depth int) error {
 		return e.record(s, v, depth)
 	case kindArray:
 		if v.Kind() == reflect.Slice || v.Kind() == reflect.Array {
+			if v.Len() > e.maxCollection && zeroWidth(s.items, map[*schema]bool{}) {
+				return fmt.Errorf("avro: array of %d zero-width items exceeds the limit of %d items", v.Len(), e.maxCollection)
+			}
 			if v.Len() > 0 {
 				e.long(int64(v.Len()))
 				for i := range v.Len() {
@@ -357,6 +363,9 @@ func (e *encoder) logical(s *schema, v reflect.Value) (bool, error) {
 		case "timestamp-micros", "local-timestamp-micros":
 			e.long(t.UnixMicro())
 		case "timestamp-nanos", "local-timestamp-nanos":
+			if !time.Unix(0, t.UnixNano()).Equal(t) {
+				return true, fmt.Errorf("avro: %v is outside the range of nanosecond timestamps, 1677 to 2262", t)
+			}
 			e.long(t.UnixNano())
 		default:
 			return false, nil
@@ -367,6 +376,9 @@ func (e *encoder) logical(s *schema, v reflect.Value) (bool, error) {
 		d := time.Duration(v.Int())
 		switch s.logical {
 		case "time-millis":
+			if ms := d.Milliseconds(); ms != int64(int32(ms)) {
+				return true, fmt.Errorf("avro: time-millis %v out of range", d)
+			}
 			e.long(d.Milliseconds())
 		case "time-micros":
 			e.long(d.Microseconds())
