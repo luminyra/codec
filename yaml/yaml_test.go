@@ -316,6 +316,7 @@ func TestDecodeErrors(t *testing.T) {
 func FuzzUnmarshal(f *testing.F) {
 	for _, doc := range []string{
 		"", "field: [a, b]", "- name: a", "a: 1\nbroken", "{:}", "v: >\n  example\n",
+		"x: " + strings.Repeat("[", 600), strings.Repeat("- ", 600) + "a",
 	} {
 		f.Add(doc)
 	}
@@ -323,4 +324,40 @@ func FuzzUnmarshal(f *testing.F) {
 		var dst any
 		_ = Unmarshal([]byte(doc), &dst)
 	})
+}
+
+// Block and flow collections nest at most 512 levels, so a few kilobytes of
+// brackets or dashes return an error instead of exhausting the stack.
+func TestNestingLimit(t *testing.T) {
+	indented := func(levels int) string {
+		var b strings.Builder
+		for i := range levels {
+			b.WriteString(strings.Repeat(" ", i) + "k:\n")
+		}
+		return b.String()
+	}
+	flow := func(levels int) string { return strings.Repeat("[", levels) + strings.Repeat("]", levels) }
+	dashes := func(levels int) string { return strings.Repeat("- ", levels) + "a" }
+	// The root collection is level 0, so 512 collections hold their values
+	// at level 512.
+	for _, nested := range []func(int) string{flow, dashes, indented} {
+		var v any
+		if err := Unmarshal([]byte(nested(512)), &v); err != nil {
+			t.Errorf("%.20s... at the limit: %v", nested(512), err)
+		}
+		if err := Unmarshal([]byte(nested(514)), &v); err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
+			t.Errorf("%.20s...: %v", nested(514), err)
+		}
+	}
+	for _, doc := range []string{
+		"x: " + strings.Repeat("[", 4<<20),
+		"x: " + strings.Repeat("{a: ", 600),
+		strings.Repeat("- ", 2<<20) + "a",
+		"- " + strings.Repeat("[", 600),
+	} {
+		var v any
+		if err := Unmarshal([]byte(doc), &v); err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
+			t.Errorf("%.20s...: %v", doc, err)
+		}
+	}
 }

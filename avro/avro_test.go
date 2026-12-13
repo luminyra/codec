@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -152,5 +154,84 @@ func TestMapEntryLimit(t *testing.T) {
 		if !atLimit && err == nil {
 			t.Fatal("accepted a map with more than 10,000 entries")
 		}
+	}
+}
+
+// A recursive schema lets every byte open another record. Decoding and
+// encoding stop at 512 levels with an error instead of exhausting the stack.
+func TestNestingLimit(t *testing.T) {
+	c := mustCodec(t, avro.Config{Schema: `{"type":"record","name":"R","fields":[{"name":"next","type":["null","R"]}]}`})
+	type node struct {
+		Next *node `avro:"next"`
+	}
+	nested := func(records int) []byte {
+		return append(bytes.Repeat([]byte{2}, records-1), 0)
+	}
+	var generic any
+	var typed node
+	if err := c.Unmarshal(nested(512), &generic); err != nil {
+		t.Fatalf("512 levels into any: %v", err)
+	}
+	if err := c.Unmarshal(nested(512), &typed); err != nil {
+		t.Fatalf("512 levels into a struct: %v", err)
+	}
+	if wire, err := c.Marshal(typed); err != nil || !bytes.Equal(wire, nested(512)) {
+		t.Fatalf("re-encode 512 levels: %v", err)
+	}
+	for _, n := range []int{513, 400_000} {
+		err := c.Unmarshal(nested(n), &generic)
+		if err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
+			t.Fatalf("%d levels: %v", n, err)
+		}
+	}
+
+	// Cyclic Go values hit the same limit when encoding.
+	cycle := map[string]any{}
+	cycle["next"] = cycle
+	list := &node{}
+	list.Next = list
+	var self any
+	self = &self
+	for _, v := range []any{cycle, list, self} {
+		if _, err := c.Marshal(v); err == nil || !strings.Contains(err.Error(), "nesting exceeds") {
+			t.Fatalf("encoded cyclic %T: %v", v, err)
+		}
+	}
+
+	// A self-referential pointer type is bounded while assigning.
+	type ptr *ptr
+	var p ptr
+	if err := mustCodec(t, avro.Config{Schema: `"int"`}).Unmarshal([]byte{2}, &p); err == nil {
+		t.Fatal("assigned through an endless pointer type")
+	}
+}
+
+// A truncated deep payload reports the field path once, with the offset where
+// decoding stopped, instead of formatting the message again at every level.
+func TestTruncatedFieldPath(t *testing.T) {
+	c := mustCodec(t, avro.Config{Schema: `{"type":"record","name":"R","fields":[
+		{"name":"id","type":"long"},{"name":"next","type":["null","R"]}]}`})
+	err := c.Unmarshal([]byte{2, 2, 4, 2}, new(any))
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("got %v", err)
+	}
+	if want := "avro: unexpected EOF (field R.next > R.next > R.id at byte 4)"; err.Error() != want {
+		t.Fatalf("got %q, want %q", err, want)
+	}
+	long := bytes.Repeat([]byte{2, 2}, 10_000)
+	allocs := testing.AllocsPerRun(5, func() {
+		if err := c.Unmarshal(long, new(any)); err == nil || len(err.Error()) > 10_000 {
+			t.Fatalf("got %d-byte error", len(err.Error()))
+		}
+	})
+	if allocs > 10_000 {
+		t.Fatalf("%v allocations for a truncated payload", allocs)
+	}
+	// Encoding failures name the path the same way.
+	flat := mustCodec(t, avro.Config{Schema: `{"type":"record","name":"R","fields":[
+		{"name":"s","type":{"type":"record","name":"S","fields":[{"name":"id","type":"long"}]}}]}`})
+	_, err = flat.Marshal(map[string]any{"s": map[string]any{"id": "x"}})
+	if err == nil || err.Error() != "avro: cannot encode string as long: codec: unsupported type (field R.s > S.id)" {
+		t.Fatalf("got %v", err)
 	}
 }

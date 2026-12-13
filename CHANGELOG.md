@@ -21,6 +21,8 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 ### Fixed
 
 - Avro rejects a struct with two fields of the same Avro name, as an `ErrUnsupportedType` error, instead of encoding the last one silently.
+- Avro, TOML, YAML and the Parquet metadata reader limit nesting, so a deep or unclosed document returns an error instead of ending the process with a stack overflow. Avro, TOML and YAML allow 512 levels when decoding and encoding, as MessagePack does, which also stops cyclic Go values in Avro. Parquet metadata allows 32 levels of structs, lists, sets and maps together.
+- Avro reports the field path of a decoding failure once, as `(field R.next > R.id at byte 4)`, instead of formatting the message again at every record. TOML and YAML render the key path only for errors, so decoding a valid deep document no longer builds a string per value.
 
 ## [proto 0.1.0] - 2026-12-09
 

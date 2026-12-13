@@ -8,6 +8,8 @@ import (
 	"io"
 	"math"
 	"time"
+
+	"github.com/luminyra/codec/internal/limit"
 )
 
 // The anonymous type lets callers construct and inspect extensions without a
@@ -46,7 +48,7 @@ func (in *input) number(width int) (uint64, error) {
 
 // Bound recursion independently of the Go stack for hostile input and cyclic
 // Go values. Prefix lengths never cause allocation before data is available.
-const maxDepth = 512
+const maxDepth = limit.MaxDepth
 
 func (in *input) value(depth int) (any, error) {
 	if depth > maxDepth {

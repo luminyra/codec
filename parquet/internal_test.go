@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -243,10 +244,28 @@ func TestThriftReader(t *testing.T) {
 			t.Errorf("accepted %x", bad)
 		}
 	}
-	deep := bytes.Repeat([]byte{0x1c}, maxThriftDepth+2)
-	r = thriftReader{data: deep}
-	if _, err := r.readStruct(); err == nil {
-		t.Error("accepted deep nesting")
+	// Structs, lists, sets and maps count toward one depth bound, so nested
+	// containers cannot exhaust the stack outside readStruct either.
+	for _, deep := range [][]byte{
+		bytes.Repeat([]byte{0x1c}, maxThriftDepth+2),
+		bytes.Repeat([]byte{0x19}, 3<<20),
+		bytes.Repeat([]byte{0x1a}, maxThriftDepth+2),
+		append([]byte{0x1b}, bytes.Repeat([]byte{1, 0xbb}, maxThriftDepth+2)...),
+		append([]byte{0x19, 0x1c}, bytes.Repeat([]byte{0x19}, maxThriftDepth)...),
+	} {
+		r = thriftReader{data: deep}
+		if _, err := r.readStruct(); err == nil || !strings.Contains(err.Error(), "nesting exceeds") {
+			t.Errorf("deep nesting %x...: %v", deep[:4], err)
+		}
+		if r.depth != 0 {
+			t.Errorf("depth %d after an error", r.depth)
+		}
+	}
+	// Lists of structs just below the bound still decode.
+	ok := append(bytes.Repeat([]byte{0x19, 0x1c}, maxThriftDepth/2-1), bytes.Repeat([]byte{0}, maxThriftDepth/2)...)
+	r = thriftReader{data: ok}
+	if _, err := r.readStruct(); err != nil {
+		t.Errorf("%d levels: %v", maxThriftDepth, err)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/limit"
 )
 
 type encoder struct{ buf []byte }
@@ -29,15 +30,20 @@ func (e *encoder) bytes(b []byte) {
 	e.buf = append(e.buf, b...)
 }
 
-// indirect follows interfaces and pointers. A nil value yields an invalid Value.
-func indirect(v reflect.Value) reflect.Value {
-	for v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer) {
+// indirect follows interfaces and pointers. A nil value yields an invalid
+// Value. It reports false for a chain longer than the nesting limit, which
+// only a cyclic value such as an interface holding a pointer to itself forms.
+func indirect(v reflect.Value) (reflect.Value, bool) {
+	for range limit.MaxDepth {
+		if !v.IsValid() || (v.Kind() != reflect.Interface && v.Kind() != reflect.Pointer) {
+			return v, true
+		}
 		if v.IsNil() {
-			return reflect.Value{}
+			return reflect.Value{}, true
 		}
 		v = v.Elem()
 	}
-	return v
+	return v, false
 }
 
 func unsupported(s *schema, v reflect.Value) error {
@@ -47,11 +53,15 @@ func unsupported(s *schema, v reflect.Value) error {
 	return fmt.Errorf("avro: cannot encode %v as %s: %w", v.Type(), s.display(), codec.ErrUnsupportedType)
 }
 
-// encode appends the binary encoding of v with schema s.
-func (e *encoder) encode(s *schema, v reflect.Value) error {
-	v = indirect(v)
+// encode appends the binary encoding of v with schema s. Depth counts the
+// enclosing records, arrays and maps, which bounds cyclic values.
+func (e *encoder) encode(s *schema, v reflect.Value, depth int) error {
+	v, ok := indirect(v)
+	if !ok || depth > limit.MaxDepth {
+		return errDepth
+	}
 	if s.kind == kindUnion {
-		return e.union(s, v)
+		return e.union(s, v, depth)
 	}
 	if !v.IsValid() {
 		if s.kind == kindNull {
@@ -118,13 +128,13 @@ func (e *encoder) encode(s *schema, v reflect.Value) error {
 			return nil
 		}
 	case kindRecord:
-		return e.record(s, v)
+		return e.record(s, v, depth)
 	case kindArray:
 		if v.Kind() == reflect.Slice || v.Kind() == reflect.Array {
 			if v.Len() > 0 {
 				e.long(int64(v.Len()))
 				for i := range v.Len() {
-					if err := e.encode(s.items, v.Index(i)); err != nil {
+					if err := e.encode(s.items, v.Index(i), depth+1); err != nil {
 						return err
 					}
 				}
@@ -140,7 +150,7 @@ func (e *encoder) encode(s *schema, v reflect.Value) error {
 				slices.SortFunc(keys, func(a, b reflect.Value) int { return strings.Compare(a.String(), b.String()) })
 				for _, k := range keys {
 					e.bytes([]byte(k.String()))
-					if err := e.encode(s.values, v.MapIndex(k)); err != nil {
+					if err := e.encode(s.values, v.MapIndex(k), depth+1); err != nil {
 						return err
 					}
 				}
@@ -184,7 +194,7 @@ func byteSlice(v reflect.Value) ([]byte, bool) {
 
 // union selects the first branch that accepts v: null for nil, otherwise the
 // first branch that encodes it without error.
-func (e *encoder) union(s *schema, v reflect.Value) error {
+func (e *encoder) union(s *schema, v reflect.Value, depth int) error {
 	var errs []error
 	for i, b := range s.branches {
 		if !v.IsValid() && b.kind != kindNull {
@@ -195,7 +205,7 @@ func (e *encoder) union(s *schema, v reflect.Value) error {
 		}
 		mark := len(e.buf)
 		e.long(int64(i))
-		err := e.encode(b, v)
+		err := e.encode(b, v, depth)
 		if err == nil {
 			return nil
 		}
@@ -205,7 +215,7 @@ func (e *encoder) union(s *schema, v reflect.Value) error {
 	return errors.Join(append([]error{unsupported(s, v)}, errs...)...)
 }
 
-func (e *encoder) record(s *schema, v reflect.Value) error {
+func (e *encoder) record(s *schema, v reflect.Value, depth int) error {
 	var lookup func(name string) (reflect.Value, bool)
 	switch {
 	case v.Kind() == reflect.Struct:
@@ -238,8 +248,8 @@ func (e *encoder) record(s *schema, v reflect.Value) error {
 			}
 			fv = reflect.ValueOf(natural(f.typ, def))
 		}
-		if err := e.encode(f.typ, fv); err != nil {
-			return fmt.Errorf("%w (field %s.%s)", err, s.name, f.name)
+		if err := e.encode(f.typ, fv, depth+1); err != nil {
+			return inField(err, s.name, f.name, -1)
 		}
 	}
 	return nil

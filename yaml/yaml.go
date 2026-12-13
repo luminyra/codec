@@ -39,6 +39,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luminyra/codec/internal/format"
+	"github.com/luminyra/codec/internal/limit"
 	"github.com/luminyra/codec/internal/tree"
 )
 
@@ -61,7 +62,8 @@ import (
 //
 // Fields that data does not mention keep their values: maps are merged and
 // sequences replace slices. Unmarshal reports a syntax error with its line,
-// or every value that does not fit, each with its line and key.
+// or every value that does not fit, each with its line and key. Mappings and
+// sequences nest up to 512 levels.
 func Unmarshal(data []byte, v any) error {
 	root, err := parse(data)
 	if err == nil {
@@ -91,6 +93,19 @@ type parser struct {
 	src   string
 	lines []line
 	i     int // the current line
+	depth int // open collections
+}
+
+// nest enters a collection at line num and returns the function that
+// leaves it. Compact sequences such as "- - - a" nest two bytes per level,
+// so a small document could otherwise exhaust the stack. As in decoding, the
+// root collection is level 0.
+func nest(depth *int, num int) func() {
+	if *depth > limit.MaxDepth {
+		fail(num, "nesting exceeds %d levels", limit.MaxDepth)
+	}
+	*depth++
+	return func() { *depth-- }
 }
 
 // syntaxError is raised with panic inside the parser and returned by parse.
@@ -234,6 +249,7 @@ func isItem(text string) bool {
 }
 
 func (p *parser) sequence(indent int) *tree.Node {
+	defer nest(&p.depth, p.lines[p.i].num)()
 	seq := &tree.Node{Kind: tree.List, Line: p.lines[p.i].num}
 	for {
 		l, ok := p.next()
@@ -263,6 +279,7 @@ func (p *parser) sequence(indent int) *tree.Node {
 }
 
 func (p *parser) mapping(indent int) *tree.Node {
+	defer nest(&p.depth, p.lines[p.i].num)()
 	m := tree.NewMap(p.lines[p.i].num)
 	for {
 		l, ok := p.next()
@@ -579,7 +596,7 @@ func moreIndented(s string) bool { return s[0] == ' ' || s[0] == '\t' }
 // flow parses a flow collection that starts at offset start, on line l, and
 // may continue on the following lines.
 func (p *parser) flow(l line, start, parentIndent int) *tree.Node {
-	f := &flowParser{src: p.src, pos: start, line: l.num}
+	f := &flowParser{src: p.src, pos: start, line: l.num, depth: p.depth}
 	n := f.value()
 	f.space()
 	if f.pos < len(f.src) && f.src[f.pos] != '\n' {
@@ -605,9 +622,10 @@ func (p *parser) flow(l line, start, parentIndent int) *tree.Node {
 
 // flowParser reads flow collections, [a, b] and {a: 1}, across lines.
 type flowParser struct {
-	src  string
-	pos  int
-	line int
+	src   string
+	pos   int
+	line  int
+	depth int // open collections, including the enclosing block ones
 }
 
 func (f *flowParser) peek() byte {
@@ -646,6 +664,7 @@ func (f *flowParser) value() *tree.Node {
 	num := f.line
 	switch c := f.peek(); c {
 	case '[':
+		defer nest(&f.depth, num)()
 		f.pos++
 		seq := &tree.Node{Kind: tree.List, Line: num}
 		for {
@@ -660,6 +679,7 @@ func (f *flowParser) value() *tree.Node {
 			}
 		}
 	case '{':
+		defer nest(&f.depth, num)()
 		f.pos++
 		m := tree.NewMap(num)
 		for {

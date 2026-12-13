@@ -10,13 +10,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/limit"
 )
 
 // Encode builds a document using the field names accepted by Decode.
 // The resulting maps have sorted keys. TOML retains native date-times.
+// Maps, lists and structs nested deeper than [limit.MaxDepth] are an error.
 func Encode(v any, tag string) (*Node, error) {
 	e := encoder{tag: tag, active: make(map[visit]bool)}
-	return e.node(reflect.ValueOf(v))
+	return e.node(reflect.ValueOf(v), 0)
 }
 
 type encoder struct {
@@ -32,7 +34,11 @@ type visit struct {
 
 var textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
 
-func (e *encoder) node(v reflect.Value) (*Node, error) {
+// node encodes v. Depth counts the enclosing maps, lists and structs.
+func (e *encoder) node(v reflect.Value, depth int) (*Node, error) {
+	if depth > limit.MaxDepth {
+		return nil, fmt.Errorf("nesting exceeds %d levels", limit.MaxDepth)
+	}
 	for v.Kind() == reflect.Interface {
 		v = v.Elem()
 	}
@@ -55,7 +61,7 @@ func (e *encoder) node(v reflect.Value) (*Node, error) {
 		defer delete(e.active, ref)
 	}
 	if v.Kind() == reflect.Pointer {
-		return e.node(v.Elem())
+		return e.node(v.Elem(), depth)
 	}
 	t := v.Type()
 	var value any
@@ -109,7 +115,7 @@ func (e *encoder) node(v reflect.Value) (*Node, error) {
 		case reflect.Array, reflect.Slice:
 			n := &Node{Kind: List, Items: make([]*Node, v.Len())}
 			for i := range v.Len() {
-				item, err := e.node(v.Index(i))
+				item, err := e.node(v.Index(i), depth+1)
 				if err != nil {
 					return nil, fmt.Errorf("[%d]: %w", i, err)
 				}
@@ -117,7 +123,7 @@ func (e *encoder) node(v reflect.Value) (*Node, error) {
 			}
 			return n, nil
 		case reflect.Map, reflect.Struct:
-			return e.mapping(v)
+			return e.mapping(v, depth)
 		default:
 			return nil, fmt.Errorf("%w %s", codec.ErrUnsupportedType, t)
 		}
@@ -129,7 +135,7 @@ func (e *encoder) node(v reflect.Value) (*Node, error) {
 	return &Node{Kind: Scalar, Value: value, Quoted: quoted}, nil
 }
 
-func (e *encoder) mapping(v reflect.Value) (*Node, error) {
+func (e *encoder) mapping(v reflect.Value, depth int) (*Node, error) {
 	n := NewMap(0)
 	t := v.Type()
 	if v.Kind() == reflect.Map {
@@ -137,7 +143,7 @@ func (e *encoder) mapping(v reflect.Value) (*Node, error) {
 			return nil, fmt.Errorf("map keys must be strings, got %s: %w", t.Key(), codec.ErrUnsupportedType)
 		}
 		for it := v.MapRange(); it.Next(); {
-			if err := e.field(n, it.Key().String(), it.Value()); err != nil {
+			if err := e.field(n, it.Key().String(), it.Value(), depth); err != nil {
 				return nil, err
 			}
 		}
@@ -154,7 +160,7 @@ func (e *encoder) mapping(v reflect.Value) (*Node, error) {
 			if field.Has("omitempty") && empty(fv) {
 				continue
 			}
-			if err := e.field(n, name, fv); err != nil {
+			if err := e.field(n, name, fv, depth); err != nil {
 				return nil, err
 			}
 		}
@@ -163,11 +169,11 @@ func (e *encoder) mapping(v reflect.Value) (*Node, error) {
 	return n, nil
 }
 
-func (e *encoder) field(n *Node, key string, v reflect.Value) error {
+func (e *encoder) field(n *Node, key string, v reflect.Value, depth int) error {
 	if !utf8.ValidString(key) {
 		return fmt.Errorf("key %q is not valid UTF-8", key)
 	}
-	child, err := e.node(v)
+	child, err := e.node(v, depth+1)
 	if err != nil {
 		return fmt.Errorf("%q: %w", key, err)
 	}

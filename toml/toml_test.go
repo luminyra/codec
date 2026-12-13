@@ -428,3 +428,40 @@ func TestUnmarshalTarget(t *testing.T) {
 		}
 	}
 }
+
+// Arrays and inline tables nest at most 512 levels below the root table, so
+// unclosed brackets return an error instead of exhausting the stack.
+func TestNestingLimit(t *testing.T) {
+	nested := func(open, close string, levels int) string {
+		return "x = " + strings.Repeat(open, levels) + strings.Repeat(close, levels)
+	}
+	var v any
+	if err := Unmarshal([]byte(nested("[", "]", 512)), &v); err != nil {
+		t.Fatalf("512 arrays: %v", err)
+	}
+	for _, doc := range []string{
+		nested("[", "]", 513),
+		"x = " + strings.Repeat("[", 4<<20),
+		nested("{a=", "}", 513),
+		"x = " + strings.Repeat("[{a=", 300),
+	} {
+		if err := Unmarshal([]byte(doc), &v); err == nil || !strings.Contains(err.Error(), "line 1: nesting exceeds 512 levels") {
+			t.Errorf("%.20s...: %v", doc, err)
+		}
+	}
+	// Dotted keys nest tables too, one per part.
+	key := strings.Repeat("a.", 511) + "a"
+	if err := Unmarshal([]byte(key+" = 1"), &v); err != nil {
+		t.Fatalf("512 key parts: %v", err)
+	}
+	for _, doc := range []string{"a." + key + " = 1", "[" + key + ".a]", "x = {" + key + ".a = 1}"} {
+		if err := Unmarshal([]byte(doc), &v); err == nil || !strings.Contains(err.Error(), "more than 512 parts") {
+			t.Errorf("%.20s...: %v", doc, err)
+		}
+	}
+	// A table nested by inline tables and dotted keys together is limited
+	// when decoding.
+	if err := Unmarshal([]byte("x = "+strings.Repeat("{"+key+" = ", 2)+"1}}"), &v); err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
+		t.Errorf("deep dotted inline tables: %v", err)
+	}
+}

@@ -104,7 +104,19 @@ type thriftReader struct {
 	depth int
 }
 
+// maxThriftDepth bounds nested structs, lists, sets and maps together.
+// Parquet metadata nests a few levels; the bound is far below the shared
+// limit.MaxDepth because no valid footer comes close to it.
 const maxThriftDepth = 32
+
+// nest enters a container value and returns the function that leaves it.
+func (r *thriftReader) nest() (func(), error) {
+	if r.depth++; r.depth > maxThriftDepth {
+		r.depth--
+		return nil, fmt.Errorf("%w: nesting exceeds %d levels", errThrift, maxThriftDepth)
+	}
+	return func() { r.depth-- }, nil
+}
 
 func (r *thriftReader) byte() (byte, error) {
 	if r.pos >= len(r.data) {
@@ -130,10 +142,11 @@ func (r *thriftReader) varint() (int64, error) {
 }
 
 func (r *thriftReader) readStruct() (tstruct, error) {
-	if r.depth++; r.depth > maxThriftDepth {
-		return nil, errThrift
+	leave, err := r.nest()
+	if err != nil {
+		return nil, err
 	}
-	defer func() { r.depth-- }()
+	defer leave()
 	s := tstruct{}
 	var id int16
 	for {
@@ -189,6 +202,11 @@ func (r *thriftReader) value(typ byte) (any, error) {
 		r.pos += int(n)
 		return b, nil
 	case tList, tSet:
+		leave, err := r.nest()
+		if err != nil {
+			return nil, err
+		}
+		defer leave()
 		h, err := r.byte()
 		if err != nil {
 			return nil, err
@@ -219,6 +237,11 @@ func (r *thriftReader) value(typ byte) (any, error) {
 		}
 		return out, nil
 	case tMap:
+		leave, err := r.nest()
+		if err != nil {
+			return nil, err
+		}
+		defer leave()
 		n, err := r.uvarint()
 		if err != nil || n > uint64(len(r.data)-r.pos) {
 			return nil, errThrift

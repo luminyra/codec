@@ -7,9 +7,11 @@
 // big.Rat (decimal). Decoding into an interface yields map[string]any for
 // records and maps, []any for arrays, int for int and int64 for long.
 //
-// Decoding accepts up to 10,000 entries in each Avro map. Decoding errors
-// match [codec.ErrMalformed], and a Go type that the schema cannot hold
-// matches [codec.ErrUnsupportedType].
+// Decoding accepts up to 10,000 entries in each Avro map. Records, arrays
+// and maps nest up to 512 levels when decoding and encoding, which also stops
+// a cyclic Go value with an error. Decoding errors match
+// [codec.ErrMalformed], and a Go type that the schema cannot hold matches
+// [codec.ErrUnsupportedType].
 package avro
 
 import (
@@ -19,6 +21,8 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/luminyra/codec"
 	"github.com/luminyra/codec/internal/format"
@@ -75,7 +79,7 @@ func (c *avroCodec) Marshal(v any) ([]byte, error) {
 	if c.id != 0 {
 		e.buf = binary.BigEndian.AppendUint32([]byte{0}, c.id)
 	}
-	if err := e.encode(c.writer, reflect.ValueOf(v)); err != nil {
+	if err := e.encode(c.writer, reflect.ValueOf(v), 0); err != nil {
 		return nil, err
 	}
 	return e.buf, nil
@@ -103,12 +107,49 @@ func (c *avroCodec) unmarshal(data []byte, dst reflect.Value) error {
 		data = data[5:]
 	}
 	d := decoder{data: data}
-	generic, err := d.read(c.writer, c.reader)
+	generic, err := d.read(c.writer, c.reader, 0)
 	if err != nil {
 		return err
 	}
 	if d.remaining() != 0 {
 		return errors.New("avro: trailing data")
 	}
-	return assign(c.reader, generic, dst.Elem())
+	return assign(c.reader, generic, dst.Elem(), 0)
 }
+
+// fieldError locates a failure inside nested records. Each record on the way
+// out appends its field instead of wrapping the error again, so a deep failure
+// costs one segment per level and the message is rendered only when read.
+type fieldError struct {
+	err    error
+	path   []string // innermost field first
+	offset int      // input position of a decoding failure, or -1
+}
+
+func inField(err error, record, field string, offset int) error {
+	fe, ok := err.(*fieldError)
+	if !ok {
+		fe = &fieldError{err: err, offset: offset}
+	}
+	fe.path = append(fe.path, record+"."+field)
+	return fe
+}
+
+func (e *fieldError) Error() string {
+	var b strings.Builder
+	b.WriteString(e.err.Error())
+	b.WriteString(" (field ")
+	for i, segment := range slices.Backward(e.path) {
+		b.WriteString(segment)
+		if i > 0 {
+			b.WriteString(" > ")
+		}
+	}
+	if e.offset >= 0 {
+		fmt.Fprintf(&b, " at byte %d", e.offset)
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+func (e *fieldError) Unwrap() error { return e.err }

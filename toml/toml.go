@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luminyra/codec/internal/format"
+	"github.com/luminyra/codec/internal/limit"
 	"github.com/luminyra/codec/internal/tree"
 )
 
@@ -41,7 +42,8 @@ import (
 //
 // Fields that data does not mention keep their values: maps are merged and
 // arrays replace slices. Unmarshal reports a syntax error with its line, or
-// every value that does not fit, each with its line and key.
+// every value that does not fit, each with its line and key. Tables and
+// arrays nest up to 512 levels, and a dotted key has at most 512 parts.
 func Unmarshal(data []byte, v any) error {
 	root, err := parse(data)
 	if err == nil {
@@ -66,11 +68,12 @@ const (
 )
 
 type parser struct {
-	src  []byte
-	pos  int
-	line int
-	root *tree.Node
-	defs map[*tree.Node]def
+	src   []byte
+	pos   int
+	line  int
+	root  *tree.Node
+	defs  map[*tree.Node]def
+	depth int // open arrays and inline tables
 }
 
 // syntaxError is raised with panic inside the parser and returned by parse.
@@ -213,6 +216,9 @@ func (p *parser) key() []string {
 		p.skipSpace()
 		if p.peek() != '.' {
 			return parts
+		}
+		if len(parts) == limit.MaxDepth {
+			p.fail("key has more than %d parts", limit.MaxDepth)
 		}
 		p.pos++
 	}
@@ -695,8 +701,17 @@ func (p *parser) escape(b *strings.Builder) {
 	}
 }
 
+// nest enters an array or inline table, which value parses recursively.
+func (p *parser) nest() {
+	if p.depth++; p.depth > limit.MaxDepth {
+		p.fail("nesting exceeds %d levels", limit.MaxDepth)
+	}
+}
+
 // array parses [ ... ], which may span lines.
 func (p *parser) array() *tree.Node {
+	p.nest()
+	defer func() { p.depth-- }()
 	n := &tree.Node{Kind: tree.List, Line: p.line}
 	p.defs[n] = closed
 	p.pos++
@@ -723,6 +738,8 @@ func (p *parser) array() *tree.Node {
 // inlineTable parses { ... } on one line. The table is complete: the rest
 // of the document cannot add to it.
 func (p *parser) inlineTable() *tree.Node {
+	p.nest()
+	defer func() { p.depth-- }()
 	t := tree.NewMap(p.line)
 	p.pos++
 	p.skipSpace()
@@ -747,11 +764,12 @@ func (p *parser) inlineTable() *tree.Node {
 	}
 }
 
-// close marks t and the tables its dotted keys defined as complete.
+// close marks t and the tables its dotted keys defined as complete. Nested
+// inline tables are already closed, so the recursion follows key parts only.
 func (p *parser) close(t *tree.Node) {
 	p.defs[t] = closed
 	for _, k := range t.Keys {
-		if child := t.Fields[k]; child.Kind == tree.Map {
+		if child := t.Fields[k]; child.Kind == tree.Map && p.defs[child] != closed {
 			p.close(child)
 		}
 	}

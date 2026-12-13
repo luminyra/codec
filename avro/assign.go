@@ -11,6 +11,7 @@ import (
 
 	"github.com/luminyra/codec"
 	"github.com/luminyra/codec/internal/fields"
+	"github.com/luminyra/codec/internal/limit"
 )
 
 var (
@@ -101,10 +102,16 @@ func twosComplement(b []byte) *big.Int {
 	return n
 }
 
-// assign stores generic value v of reader schema s in dst.
-func assign(s *schema, v any, dst reflect.Value) error {
+// assign stores generic value v of reader schema s in dst. Depth counts the
+// enclosing records, arrays and maps, as in decoding, and also pointers to
+// pointers, so a self-referential type such as type P *P cannot recurse
+// without end.
+func assign(s *schema, v any, dst reflect.Value, depth int) error {
+	if depth > limit.MaxDepth {
+		return errDepth
+	}
 	if u, ok := v.(unionValue); ok {
-		return assign(s.branches[u.index], u.value, dst)
+		return assign(s.branches[u.index], u.value, dst, depth)
 	}
 	switch dst.Kind() {
 	case reflect.Interface:
@@ -126,7 +133,10 @@ func assign(s *schema, v any, dst reflect.Value) error {
 		if dst.IsNil() {
 			dst.Set(reflect.New(dst.Type().Elem()))
 		}
-		return assign(s, v, dst.Elem())
+		if dst.Type().Elem().Kind() == reflect.Pointer {
+			depth++
+		}
+		return assign(s, v, dst.Elem(), depth)
 	}
 	if v == nil {
 		switch dst.Kind() {
@@ -180,11 +190,11 @@ func assign(s *schema, v any, dst reflect.Value) error {
 			return nil
 		}
 	case kindRecord:
-		return assignRecord(s, v.(map[string]any), dst)
+		return assignRecord(s, v.(map[string]any), dst, depth)
 	case kindMap:
-		return assignMap(s, v.(map[string]any), dst, func(string) *schema { return s.values })
+		return assignMap(s, v.(map[string]any), dst, func(string) *schema { return s.values }, depth)
 	case kindArray:
-		return assignArray(s, v.([]any), dst)
+		return assignArray(s, v.([]any), dst, depth)
 	}
 	return mismatch(s, dst)
 }
@@ -241,7 +251,7 @@ func assignInt(s *schema, n int64, dst reflect.Value) error {
 	return mismatch(s, dst)
 }
 
-func assignRecord(s *schema, rec map[string]any, dst reflect.Value) error {
+func assignRecord(s *schema, rec map[string]any, dst reflect.Value, depth int) error {
 	switch dst.Kind() {
 	case reflect.Struct:
 		index, err := fieldsOf(dst.Type())
@@ -253,8 +263,8 @@ func assignRecord(s *schema, rec map[string]any, dst reflect.Value) error {
 			if !ok {
 				continue // the Go type does not need this field
 			}
-			if err := assign(f.typ, rec[f.name], dst.FieldByIndex(field.Index)); err != nil {
-				return fmt.Errorf("%w (field %s.%s)", err, s.name, f.name)
+			if err := assign(f.typ, rec[f.name], dst.FieldByIndex(field.Index), depth+1); err != nil {
+				return inField(err, s.name, f.name, -1)
 			}
 		}
 		return nil
@@ -263,14 +273,14 @@ func assignRecord(s *schema, rec map[string]any, dst reflect.Value) error {
 		for _, f := range s.fields {
 			byField[f.name] = f.typ
 		}
-		return assignMap(s, rec, dst, func(k string) *schema { return byField[k] })
+		return assignMap(s, rec, dst, func(k string) *schema { return byField[k] }, depth)
 	}
 	return mismatch(s, dst)
 }
 
 // assignMap fills a map with string keys, decoding each value with the schema
 // that valueSchema returns for its key.
-func assignMap(s *schema, m map[string]any, dst reflect.Value, valueSchema func(key string) *schema) error {
+func assignMap(s *schema, m map[string]any, dst reflect.Value, valueSchema func(key string) *schema, depth int) error {
 	t := dst.Type()
 	if t.Kind() != reflect.Map || t.Key().Kind() != reflect.String {
 		return mismatch(s, dst)
@@ -280,7 +290,7 @@ func assignMap(s *schema, m map[string]any, dst reflect.Value, valueSchema func(
 	}
 	for k, v := range m {
 		item := reflect.New(t.Elem()).Elem()
-		if err := assign(valueSchema(k), v, item); err != nil {
+		if err := assign(valueSchema(k), v, item, depth+1); err != nil {
 			return err
 		}
 		dst.SetMapIndex(reflect.ValueOf(k).Convert(t.Key()), item)
@@ -288,12 +298,12 @@ func assignMap(s *schema, m map[string]any, dst reflect.Value, valueSchema func(
 	return nil
 }
 
-func assignArray(s *schema, items []any, dst reflect.Value) error {
+func assignArray(s *schema, items []any, dst reflect.Value, depth int) error {
 	switch dst.Kind() {
 	case reflect.Slice:
 		out := reflect.MakeSlice(dst.Type(), len(items), len(items))
 		for i, item := range items {
-			if err := assign(s.items, item, out.Index(i)); err != nil {
+			if err := assign(s.items, item, out.Index(i), depth+1); err != nil {
 				return err
 			}
 		}
@@ -304,7 +314,7 @@ func assignArray(s *schema, items []any, dst reflect.Value) error {
 			return fmt.Errorf("avro: array of %d items does not fit %v", len(items), dst.Type())
 		}
 		for i, item := range items {
-			if err := assign(s.items, item, dst.Index(i)); err != nil {
+			if err := assign(s.items, item, dst.Index(i), depth+1); err != nil {
 				return err
 			}
 		}

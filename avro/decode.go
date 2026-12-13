@@ -6,6 +6,8 @@ import (
 	"io"
 	"math"
 	"slices"
+
+	"github.com/luminyra/codec/internal/limit"
 )
 
 // maxCollection bounds the entries in one decoded map, and in one array whose
@@ -142,7 +144,10 @@ type decoder struct {
 	pos  int
 }
 
-var errTruncated = fmt.Errorf("avro: %w", io.ErrUnexpectedEOF)
+var (
+	errTruncated = fmt.Errorf("avro: %w", io.ErrUnexpectedEOF)
+	errDepth     = fmt.Errorf("avro: nesting exceeds %d levels", limit.MaxDepth)
+)
 
 func (d *decoder) remaining() int { return len(d.data) - d.pos }
 
@@ -232,8 +237,12 @@ func zeroWidth(s *schema, seen map[*schema]bool) bool {
 }
 
 // read decodes one datum written with w and resolves it to the generic
-// representation of reader schema r.
-func (d *decoder) read(w, r *schema) (any, error) {
+// representation of reader schema r. Depth counts the enclosing records,
+// arrays and maps.
+func (d *decoder) read(w, r *schema, depth int) (any, error) {
+	if depth > limit.MaxDepth {
+		return nil, errDepth
+	}
 	if w.kind == kindUnion {
 		i, err := d.long()
 		if err != nil {
@@ -249,7 +258,7 @@ func (d *decoder) read(w, r *schema) (any, error) {
 		if !ok {
 			return nil, fmt.Errorf("avro: no branch of the reader union accepts %s", w.display())
 		}
-		v, err := d.read(w, r.branches[i])
+		v, err := d.read(w, r.branches[i], depth)
 		return unionValue{i, v}, err
 	}
 	if !matches(w, r) {
@@ -329,9 +338,9 @@ func (d *decoder) read(w, r *schema) (any, error) {
 			if rf != nil {
 				target = rf.typ
 			}
-			v, err := d.read(wf.typ, target)
+			v, err := d.read(wf.typ, target, depth+1)
 			if err != nil {
-				return nil, fmt.Errorf("%w (field %s.%s)", err, w.name, wf.name)
+				return nil, inField(err, w.name, wf.name, d.pos)
 			}
 			if rf != nil {
 				out[rf.name] = v
@@ -365,7 +374,7 @@ func (d *decoder) read(w, r *schema) (any, error) {
 				return nil, fmt.Errorf("avro: array block of %d items exceeds the input", n)
 			}
 			for range n {
-				v, err := d.read(w.items, r.items)
+				v, err := d.read(w.items, r.items, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -390,7 +399,7 @@ func (d *decoder) read(w, r *schema) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				v, err := d.read(w.values, r.values)
+				v, err := d.read(w.values, r.values, depth+1)
 				if err != nil {
 					return nil, err
 				}

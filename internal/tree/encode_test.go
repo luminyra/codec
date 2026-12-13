@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luminyra/codec/internal/tree"
 	"github.com/luminyra/codec/toml"
 	"github.com/luminyra/codec/yaml"
 )
@@ -102,5 +103,79 @@ func TestMarshalSharedAndCyclicReferences(t *testing.T) {
 				t.Fatalf("shared references decoded as %#v, %v", got, err)
 			}
 		})
+	}
+}
+
+// nestedLists returns levels lists, each holding the next.
+func nestedLists(levels int) any {
+	var v any = []any{}
+	for range levels - 1 {
+		v = []any{v}
+	}
+	return v
+}
+
+func TestNestingLimit(t *testing.T) {
+	for _, codec := range formats {
+		t.Run(codec.name, func(t *testing.T) {
+			// The root table is one level, so the value under x has the rest.
+			data, err := codec.marshal(map[string]any{"x": nestedLists(512)})
+			if err != nil {
+				t.Fatalf("512 levels: %v", err)
+			}
+			var got map[string]any
+			if err := codec.unmarshal(data, &got); err != nil {
+				t.Fatalf("decode 512 levels: %v", err)
+			}
+			if _, err := codec.marshal(map[string]any{"x": nestedLists(513)}); err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
+				t.Fatalf("513 levels: %v", err)
+			}
+		})
+	}
+}
+
+func TestDecodeNestingLimit(t *testing.T) {
+	deep := func(levels int) *tree.Node {
+		n := &tree.Node{Kind: tree.Scalar, Line: 1, Value: int64(1)}
+		for range levels {
+			n = &tree.Node{Kind: tree.List, Line: 1, Items: []*tree.Node{n}}
+		}
+		return n
+	}
+	var generic any
+	if err := tree.Decode(deep(512), &generic, "toml", nil); err != nil {
+		t.Fatalf("512 levels into any: %v", err)
+	}
+	var typed [][][]int
+	if err := tree.Decode(deep(3), &typed, "toml", nil); err != nil || typed[0][0][0] != 1 {
+		t.Fatalf("got %v, %v", typed, err)
+	}
+	for _, dst := range []any{&generic, new([]any)} {
+		err := tree.Decode(deep(10_000), dst, "toml", nil)
+		if err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
+			t.Fatalf("10,000 levels into %T: %v", dst, err)
+		}
+		// The path is rendered once, for the error.
+		if !strings.Contains(err.Error(), strings.Repeat("[0]", 512)) {
+			t.Fatalf("error lacks the path: %.80s", err)
+		}
+	}
+	// A self-referential pointer type is bounded too.
+	type ptr *ptr
+	var p ptr
+	if err := tree.Decode(deep(0), &p, "toml", nil); err == nil {
+		t.Fatal("decoded through an endless pointer type")
+	}
+	// Paths are built only for errors: a valid deep document allocates
+	// little more than the values it produces.
+	doc := deep(512)
+	allocs := testing.AllocsPerRun(5, func() {
+		var v any
+		if err := tree.Decode(doc, &v, "toml", nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 2000 {
+		t.Fatalf("%v allocations for 512 levels", allocs)
 	}
 }
