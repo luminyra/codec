@@ -106,29 +106,26 @@ type WriterConfig struct {
 // Writer writes successive batches of rows to a single Parquet file.
 type Writer[T any] struct {
 	rows *rowWriter
-	err  error
 }
 
-// NewWriter creates a writer for records of type T. Write or Close reports
-// invalid schemas and configuration. Close completes the file footer.
-func NewWriter[T any](w io.Writer, cfg WriterConfig) *Writer[T] {
+// NewWriter creates a writer for records of type T. It returns an error when
+// T is not a supported row type or cfg is invalid. Close completes the file
+// footer.
+func NewWriter[T any](w io.Writer, cfg WriterConfig) (*Writer[T], error) {
 	rows, err := newRowWriter(w, reflect.TypeFor[T](), cfg)
-	return &Writer[T]{rows, err}
+	if err != nil {
+		return nil, err
+	}
+	return &Writer[T]{rows}, nil
 }
 
 // Write appends rows in order and returns the count accepted before any error.
 func (w *Writer[T]) Write(rows []T) (int, error) {
-	if w.err != nil {
-		return 0, w.err
-	}
 	return w.rows.writeRows(reflect.ValueOf(rows))
 }
 
 // Close flushes the last row group and writes the footer to the supplied writer.
 func (w *Writer[T]) Close() error {
-	if w.err != nil {
-		return w.err
-	}
 	return w.rows.close()
 }
 

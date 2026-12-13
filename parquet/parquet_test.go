@@ -86,7 +86,7 @@ func TestConfigAndGrouping(t *testing.T) {
 		{parquet.WriterConfig{RowGroupSize: 5, Compression: parquet.Gzip}, 5, 2},
 	} {
 		var out bytes.Buffer
-		w := parquet.NewWriter[id](&out, tc.cfg)
+		w := newWriter[id](t, &out, tc.cfg)
 		rows := make([]id, tc.groupSize+3)
 		for i := range rows {
 			rows[i].ID = int64(i)
@@ -140,23 +140,26 @@ func TestErrors(t *testing.T) {
 			t.Fatal("accepted invalid size or file")
 		}
 	}
-	for _, w := range []*parquet.Writer[order]{
-		parquet.NewWriter[order](nil, parquet.WriterConfig{}),
-		parquet.NewWriter[order](io.Discard, parquet.WriterConfig{RowGroupSize: -1}),
+	for _, cfg := range []struct {
+		out io.Writer
+		cfg parquet.WriterConfig
+	}{
+		{nil, parquet.WriterConfig{}},
+		{io.Discard, parquet.WriterConfig{RowGroupSize: -1}},
+		{io.Discard, parquet.WriterConfig{Compression: 9}},
 	} {
-		if _, err := w.Write(nil); err == nil || w.Close() == nil {
-			t.Fatal("invalid writer succeeded")
+		if w, err := parquet.NewWriter[order](cfg.out, cfg.cfg); w != nil || err == nil {
+			t.Fatalf("NewWriter(%v, %+v) succeeded", cfg.out, cfg.cfg)
 		}
 	}
-	bad := parquet.NewWriter[int](io.Discard, parquet.WriterConfig{})
-	if _, err := bad.Write([]int{1}); !errors.Is(err, codec.ErrUnsupportedType) {
+	if w, err := parquet.NewWriter[int](io.Discard, parquet.WriterConfig{}); w != nil || !errors.Is(err, codec.ErrUnsupportedType) {
 		t.Fatal(err)
 	}
 }
 
 func TestPointerStream(t *testing.T) {
 	var file bytes.Buffer
-	w := parquet.NewWriter[*order](&file, parquet.WriterConfig{})
+	w := newWriter[*order](t, &file, parquet.WriterConfig{})
 	rows := []*order{{12, "tea", 2}}
 	if n, err := w.Write(append(slices.Clone(rows), nil)); n != 0 || !errors.Is(err, codec.ErrUnsupportedType) {
 		t.Fatalf("nil row Write = %d, %v", n, err)
@@ -187,7 +190,7 @@ func TestMillionRowsBounded(t *testing.T) {
 	}
 	cfg := parquet.WriterConfig{RowGroupSize: groupSize, Compression: parquet.Uncompressed}
 	// Discard the output to measure the writer's live heap independently of file size.
-	w := parquet.NewWriter[shipment](io.Discard, cfg)
+	w := newWriter[shipment](t, io.Discard, cfg)
 	batch := make([]shipment, batchSize)
 	for i := range batch {
 		for j := range batch[i].Label {
@@ -229,4 +232,13 @@ func TestMillionRowsBounded(t *testing.T) {
 	if peak > 8*groupBytes {
 		t.Fatalf("live heap grew past eight row groups (%d bytes)", 8*groupBytes)
 	}
+}
+
+func newWriter[T any](t testing.TB, out io.Writer, cfg parquet.WriterConfig) *parquet.Writer[T] {
+	t.Helper()
+	w, err := parquet.NewWriter[T](out, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
 }

@@ -15,7 +15,10 @@ func ExampleNewWriter() {
 		Units int32 `parquet:"units"`
 	}
 	var file bytes.Buffer
-	w := parquet.NewWriter[orderRow](&file, parquet.WriterConfig{RowGroupSize: 2})
+	w, err := parquet.NewWriter[orderRow](&file, parquet.WriterConfig{RowGroupSize: 2})
+	if err != nil {
+		panic(err)
+	}
 	if _, err := w.Write([]orderRow{{101, 3}, {102, 1}}); err != nil {
 		panic(err)
 	}

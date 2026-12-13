@@ -149,7 +149,7 @@ func TestAllTypesRoundTrip(t *testing.T) {
 	for _, c := range []parquet.Compression{parquet.Snappy, parquet.Gzip, parquet.Uncompressed} {
 		in := sampleRows(500)
 		var buf bytes.Buffer
-		w := parquet.NewWriter[allTypes](&buf, parquet.WriterConfig{Compression: c, RowGroupSize: 64})
+		w := newWriter[allTypes](t, &buf, parquet.WriterConfig{Compression: c, RowGroupSize: 64})
 		for i := 0; i < len(in); i += 100 {
 			if n, err := w.Write(in[i : i+100]); err != nil || n != 100 {
 				t.Fatalf("Write = %d, %v", n, err)
@@ -249,7 +249,7 @@ func TestProjectionConversions(t *testing.T) {
 func TestStreamingReader(t *testing.T) {
 	in := sampleRows(130)
 	var buf bytes.Buffer
-	w := parquet.NewWriter[*allTypes](&buf, parquet.WriterConfig{RowGroupSize: 50})
+	w := newWriter[*allTypes](t, &buf, parquet.WriterConfig{RowGroupSize: 50})
 	ptrs := make([]*allTypes, len(in))
 	for i := range in {
 		ptrs[i] = &in[i]
@@ -315,8 +315,7 @@ func TestSchemaErrors(t *testing.T) {
 			t.Errorf("Marshal(%T) = %v", row, err)
 		}
 	}
-	w := parquet.NewWriter[allTypes](io.Discard, parquet.WriterConfig{Compression: 9})
-	if _, err := w.Write(nil); err == nil {
+	if _, err := parquet.NewWriter[allTypes](io.Discard, parquet.WriterConfig{Compression: 9}); err == nil {
 		t.Error("accepted unknown compression")
 	}
 }
@@ -333,7 +332,7 @@ func (f *failingWriter) Write(p []byte) (int, error) {
 
 func TestWriterErrors(t *testing.T) {
 	for after := range 4 {
-		w := parquet.NewWriter[allTypes](&failingWriter{after}, parquet.WriterConfig{RowGroupSize: 2})
+		w := newWriter[allTypes](t, &failingWriter{after}, parquet.WriterConfig{RowGroupSize: 2})
 		_, werr := w.Write(sampleRows(3))
 		if cerr := w.Close(); werr == nil && cerr == nil {
 			t.Fatalf("after %d writes: no error", after)
@@ -396,5 +395,32 @@ func TestCorruptFiles(t *testing.T) {
 	// A truncated file is reported by the io.ReaderAt.
 	if _, err := parquet.NewReader[fixtureRow](bytes.NewReader(good[:len(good)/2]), int64(len(good))); err == nil {
 		t.Error("accepted a file shorter than its size")
+	}
+}
+
+// Nanosecond timestamps outside the int64 range, including the zero time,
+// return an error instead of writing a different instant.
+func TestNanosecondRange(t *testing.T) {
+	type event struct {
+		At    time.Time  `parquet:"at,timestamp(nanosecond)"`
+		Opt   *time.Time `parquet:"opt,timestamp(nanosecond)"`
+		Milli time.Time  `parquet:"milli,timestamp(millisecond)"`
+	}
+	ok := time.Date(2262, 4, 11, 0, 0, 0, 0, time.UTC)
+	for _, bad := range []event{{}, {At: time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)}, {At: ok, Opt: &time.Time{}}} {
+		var buf bytes.Buffer
+		w := newWriter[event](t, &buf, parquet.WriterConfig{})
+		if n, err := w.Write([]event{{At: ok}, bad}); n != 0 || err == nil || !strings.Contains(err.Error(), "row 1") {
+			t.Fatalf("Write(%v) = %d, %v", bad, n, err)
+		}
+	}
+	in := []event{{At: ok, Opt: &ok, Milli: time.Time{}.UTC()}, {At: time.Unix(0, -1).UTC()}}
+	data, err := parquet.Codec.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []event
+	if err := parquet.Codec.Unmarshal(data, &out); err != nil || !out[0].At.Equal(ok) || !out[0].Opt.Equal(ok) || !out[0].Milli.Equal(time.Time{}) || !out[1].At.Equal(in[1].At) {
+		t.Fatalf("round trip = %+v, %v", out, err)
 	}
 }

@@ -70,9 +70,9 @@ Use a struct with `avro` tags or a string-keyed map for a record. A pointer can 
 
 ### Parquet
 
-`parquet.Codec` writes a slice of flat structs as a complete file and reads into a pointer to a row slice. Pointer fields represent nullable columns. A `time.Time` field stores a UTC timestamp in microseconds by default. Add `timestamp(millisecond)`, `timestamp(nanosecond)` or `date` to its `parquet` tag to change the representation.
+`parquet.Codec` writes a slice of flat structs as a complete file and reads into a pointer to a row slice. Pointer fields represent nullable columns. A `time.Time` field stores a UTC timestamp in microseconds by default. Add `timestamp(millisecond)`, `timestamp(nanosecond)` or `date` to its `parquet` tag to change the representation. A `timestamp(nanosecond)` field accepts times from 1677 to 2262 and returns an error for others, including the zero `time.Time`.
 
-For large exports, create a writer with `parquet.NewWriter[T]`, pass successive slices to `Write`, then call `Close` to flush the last row group and file footer. The default row group holds 131,072 rows. `WriterConfig.Compression` defaults to `parquet.Snappy` and also accepts `parquet.Gzip` and `parquet.Uncompressed`.
+For large exports, create a writer with `parquet.NewWriter[T]`, which returns an error for an unsupported row type or configuration, pass successive slices to `Write`, then call `Close` to flush the last row group and file footer. The default row group holds 131,072 rows. `WriterConfig.Compression` defaults to `parquet.Snappy` and also accepts `parquet.Gzip` and `parquet.Uncompressed`.
 
 `parquet.NewReader[T]` takes an `io.ReaderAt` and the file size. It reads selected columns by name from version 1 and 2 data pages, including dictionary, RLE, delta and byte-stream-split encodings and legacy INT96 timestamps. Requesting a nested or repeated column, or reading a column compressed with Zstandard, returns an error.
 

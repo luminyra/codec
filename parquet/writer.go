@@ -66,17 +66,15 @@ func (w *rowWriter) write(p []byte) {
 	w.err = err
 }
 
-// writeRows validates every row before appending any, so a nil row leaves
-// the file unchanged.
+// writeRows validates every row before appending any, so a nil row or a
+// value the file cannot represent leaves the file unchanged.
 func (w *rowWriter) writeRows(rows reflect.Value) (int, error) {
 	if w.err != nil {
 		return 0, w.err
 	}
-	if w.rowType.Kind() == reflect.Pointer {
-		for i := range rows.Len() {
-			if rows.Index(i).IsNil() {
-				return 0, fmt.Errorf("parquet: row %d is nil: %w", i, codec.ErrUnsupportedType)
-			}
+	for i := range rows.Len() {
+		if err := w.validate(i, rows.Index(i)); err != nil {
+			return 0, err
 		}
 	}
 	for i := range rows.Len() {
@@ -92,6 +90,34 @@ func (w *rowWriter) writeRows(rows reflect.Value) (int, error) {
 		}
 	}
 	return rows.Len(), nil
+}
+
+// validate checks row i: a pointer row must be non-nil, and a nanosecond
+// timestamp must lie within the int64 range of Unix nanoseconds, from 1677
+// to 2262, which excludes the zero time.Time.
+func (w *rowWriter) validate(i int, row reflect.Value) error {
+	if row.Kind() == reflect.Pointer {
+		if row.IsNil() {
+			return fmt.Errorf("parquet: row %d is nil: %w", i, codec.ErrUnsupportedType)
+		}
+		row = row.Elem()
+	}
+	for _, c := range w.cols {
+		if c.unit != unitNanos {
+			continue
+		}
+		v := row.FieldByIndex(c.index)
+		if c.optional {
+			if v.IsNil() {
+				continue
+			}
+			v = v.Elem()
+		}
+		if t := v.Interface().(time.Time); !time.Unix(0, t.UnixNano()).Equal(t) {
+			return fmt.Errorf("parquet: row %d column %s: %v is outside the range of nanosecond timestamps, 1677 to 2262", i, c.name, t)
+		}
+	}
+	return nil
 }
 
 func (w *rowWriter) appendValue(i int, v reflect.Value) {
@@ -129,8 +155,14 @@ func (w *rowWriter) appendValue(i int, v reflect.Value) {
 		var n int64
 		switch {
 		case c.unit != unitNone:
-			t := v.Interface().(time.Time)
-			n = map[timeUnit]func() int64{unitMillis: t.UnixMilli, unitMicros: t.UnixMicro, unitNanos: t.UnixNano}[c.unit]()
+			switch t := v.Interface().(time.Time); c.unit {
+			case unitMillis:
+				n = t.UnixMilli()
+			case unitMicros:
+				n = t.UnixMicro()
+			default:
+				n = t.UnixNano()
+			}
 		case c.unsigned:
 			n = int64(v.Uint())
 		default:

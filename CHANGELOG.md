@@ -4,6 +4,10 @@
 
 This release requires a version of Luminyra errs with `errs.Sentinel`.
 
+### Breaking
+
+- **Breaking:** `parquet.NewWriter` returns `(*Writer[T], error)` and reports an unsupported row type, a nil `io.Writer` or an invalid `WriterConfig` at once, instead of from the first `Write` or `Close`. Callers check the error where they create the writer.
+
 ### Added
 
 - Added `codec.ErrMalformed`, with the machine-readable code `CODEC_MALFORMED`. Every decoding error of the formats in this repository now matches either `ErrMalformed` (invalid or truncated input, a value that does not fit its field, input beyond a decoding limit) or `ErrUnsupportedType` (a Go type the format cannot hold, or a target that is not a non-nil pointer), so a consumer can tell bad data from programming errors with `errors.Is`. Only failures of the `io.ReaderAt` behind a Parquet reader match neither.
@@ -29,6 +33,7 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 
 ### Fixed
 
+- A Parquet `timestamp(nanosecond)` field outside 1677 to 2262, including the zero `time.Time`, returns an error from `Write` instead of storing a different instant. The writer no longer allocates a map for each timestamp.
 - Avro rejects a struct with two fields of the same Avro name, as an `ErrUnsupportedType` error, instead of encoding the last one silently.
 - Avro `time-millis` and `timestamp-nanos` values outside the range of their encoding return an error instead of writing data that cannot be read back or a different instant.
 - Avro, TOML, YAML and the Parquet metadata reader limit nesting, so a deep or unclosed document returns an error instead of ending the process with a stack overflow. Avro, TOML and YAML allow 512 levels when decoding and encoding, as MessagePack does, which also stops cyclic Go values in Avro. Parquet metadata allows 32 levels of structs, lists, sets and maps together.
