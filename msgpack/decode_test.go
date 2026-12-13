@@ -161,6 +161,32 @@ func TestPointerBinaryMethodOverridesUnderlyingType(t *testing.T) {
 	}
 }
 
+// Integers go to float fields that hold them exactly, as JavaScript encoders
+// write whole numbers as integers.
+func TestIntegersToFloats(t *testing.T) {
+	for _, tc := range []struct {
+		wire string
+		dst  any
+		want any
+	}{
+		{"0a", new(float64), 10.0}, {"f6", new(float32), float32(-10)},
+		{"cf0020000000000000", new(float64), float64(1 << 53)}, {"d3ffe0000000000000", new(float64), float64(-1 << 53)},
+		{"cfffffffffffffffff", new(float64), nil}, {"cf0020000000000001", new(float64), nil},
+		{"ce01000001", new(float32), nil}, {"d27fffffff", new(float32), nil}, {"d3ffdfffffffffffff", new(float64), nil},
+	} {
+		data, _ := hex.DecodeString(tc.wire)
+		err := Unmarshal(data, tc.dst)
+		got := reflect.ValueOf(tc.dst).Elem().Interface()
+		if tc.want == nil {
+			if !errors.Is(err, codec.ErrMalformed) {
+				t.Errorf("%s into %T = %v, %v; want an inexact error", tc.wire, tc.dst, got, err)
+			}
+		} else if err != nil || got != tc.want {
+			t.Errorf("%s into %T = %v, %v", tc.wire, tc.dst, got, err)
+		}
+	}
+}
+
 func TestIntegerConversions(t *testing.T) {
 	var u uint8
 	if err := Unmarshal([]byte{0xd0, 7}, &u); err != nil || u != 7 {

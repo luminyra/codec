@@ -20,6 +20,8 @@ import (
 // []byte, time.Time, []any, map[string]any, or an anonymous extension value
 // of the form struct{ Type int8; Data []byte }. Maps with non-string or
 // repeated keys retain all entries in an opaque value that Marshal accepts.
+// An integer is stored in a float field that represents it exactly, since
+// senders such as JavaScript encode whole numbers as integers.
 //
 // A target that is not a non-nil pointer, or a field type that MessagePack
 // cannot hold, returns an error matching [codec.ErrUnsupportedType]. Other
@@ -81,6 +83,10 @@ func assign(dst reflect.Value, x any, depth int) error {
 			dst.SetInt(int64(n))
 			return nil
 		}
+		if f := floatOf(dst, float64(n), float32(n)); dst.CanFloat() && f < 0x1p64 && uint64(f) == n {
+			dst.SetFloat(f)
+			return nil
+		}
 	case int64:
 		if dst.CanInt() && !dst.OverflowInt(n) {
 			dst.SetInt(n)
@@ -88,6 +94,10 @@ func assign(dst reflect.Value, x any, depth int) error {
 		}
 		if dst.CanUint() && n >= 0 && !dst.OverflowUint(uint64(n)) {
 			dst.SetUint(uint64(n))
+			return nil
+		}
+		if f := floatOf(dst, float64(n), float32(n)); dst.CanFloat() && f < 0x1p63 && int64(f) == n {
+			dst.SetFloat(f)
 			return nil
 		}
 	case float32, float64:
@@ -141,6 +151,15 @@ func assign(dst reflect.Value, x any, depth int) error {
 		return fmt.Errorf("msgpack: cannot store %T in %s: %w", x, dst.Type(), codec.ErrUnsupportedType)
 	}
 	return fmt.Errorf("msgpack: cannot store %T in %s", x, dst.Type())
+}
+
+// floatOf returns an integer as the float type of dst, rounded to float32
+// for a float32 field, so the caller can check that it is exact.
+func floatOf(dst reflect.Value, f64 float64, f32 float32) float64 {
+	if dst.Kind() == reflect.Float32 {
+		return float64(f32)
+	}
+	return f64
 }
 
 func assignStruct(dst reflect.Value, items pairs, depth int) error {

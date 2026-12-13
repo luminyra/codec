@@ -46,7 +46,8 @@ func Marshal(v any) ([]byte, error) {
 //
 // Unmarshal follows the rules of encoding/json/v2, with two differences: a
 // member that matches no field is an error, and a [time.Duration] is written
-// as a string that [time.ParseDuration] accepts, such as "30s" or "1h30m".
+// as a string that [time.ParseDuration] accepts, such as "30s" or "1h30m", or
+// as null for zero.
 // Names match the json tags, or the Go field names, exactly; a type that
 // implements [encoding.TextUnmarshaler] reads a string. Fields that data does
 // not mention keep their values. Times and durations have nanosecond precision.
@@ -92,6 +93,10 @@ var options = json.JoinOptions(
 		}),
 	)),
 	json.WithUnmarshalers(json.UnmarshalFunc(func(data []byte, d *time.Duration) error {
+		if string(data) == "null" {
+			*d = 0 // as JSON null sets other values to zero
+			return nil
+		}
 		var s string
 		if err := json.Unmarshal(data, &s); err != nil {
 			return err

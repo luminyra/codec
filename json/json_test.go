@@ -171,6 +171,14 @@ func TestUnsupportedTypes(t *testing.T) {
 	}
 }
 
+// JSON null sets a duration to zero, as it does for other values.
+func TestNullDuration(t *testing.T) {
+	cfg := struct{ T, U time.Duration }{time.Minute, time.Second}
+	if err := Lenient.Unmarshal([]byte(`{"T":null}`), &cfg); err != nil || cfg.T != 0 || cfg.U != time.Second {
+		t.Fatalf("cfg = %+v, %v", cfg, err)
+	}
+}
+
 func TestInvalidDurationKeepsPreviousValue(t *testing.T) {
 	cfg := struct {
 		Timeout time.Duration `json:"timeout"`
