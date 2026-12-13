@@ -15,6 +15,21 @@ import (
 // maxPage bounds the uncompressed size a page header may claim.
 const maxPage = 1 << 30
 
+// A compressed page cannot expand beyond the limit of its format, so a page
+// header that claims more than its compressed bytes can produce is rejected
+// before the output is allocated. A Snappy copy element produces at most 64
+// bytes from 3 input bytes. Deflate produces at most 258 bytes from a match
+// coded in 2 bits, which is its well-known 1032:1 limit; the Gzip header and
+// trailer only lower the ratio.
+const (
+	maxSnappyRatio  = 22
+	maxDeflateRatio = 1032
+)
+
+// initialValues caps the capacity allocated from a declared value count, so
+// slices grow with the values a page actually holds.
+const initialValues = 1 << 12
+
 // leaf is a top-level primitive column of a file.
 type leaf struct {
 	name     string
@@ -36,23 +51,47 @@ type binding struct {
 	leaf *leaf
 }
 
-// chunk holds the decoded values of one column in the current row group.
+// window bounds the values a column decodes ahead of the rows that use them,
+// and windowBytes the bytes of variable-length values it builds ahead.
+const (
+	window      = 1 << 10
+	windowBytes = 1 << 20
+)
+
+// chunk reads the entries of one column in the current row group. It holds
+// the column chunk's bytes, decompresses one page at a time and decodes at
+// most a window of values ahead, so its memory follows the bytes of the file
+// however many values a page repeats.
 type chunk struct {
-	vals    values
-	defined []bool // nil for a required column
+	leaf        *leaf
+	tr          thriftReader // pages of the column chunk
+	compression int
+	dict        *values
+	left        int // entries in pages not yet started
+
+	levels  *hybrid // definition levels of the current page; nil for a required column
+	entries int     // entries left in the current page
+	pending int     // values of the current page not yet decoded
+	page    pageValues
+	vals    values // decoded values not yet assigned
 	next    int    // next value in vals
 }
 
 // rowReader reads rows of a reflected type. Reader[T] and Codec share it.
 type rowReader struct {
 	r        io.ReaderAt
+	size     int64 // file size, which bounds every column chunk
 	rowType  reflect.Type
 	bindings []binding
 	groups   []tstruct
 	group    int // next row group to load
-	chunks   []chunk
+	chunks   []*chunk
 	row      int // next row in the loaded group
 	rows     int // rows in the loaded group
+	// limit bounds the bytes that read fills, counted in used: each row,
+	// each value a pointer field allocates and each string or byte slice.
+	// Zero means no limit.
+	limit, used int64
 }
 
 func newRowReader(r io.ReaderAt, size int64, rowType reflect.Type) (*rowReader, error) {
@@ -71,7 +110,7 @@ func newRowReader(r io.ReaderAt, size int64, rowType reflect.Type) (*rowReader, 
 	if err != nil {
 		return nil, err
 	}
-	rr := &rowReader{r: r, rowType: rowType}
+	rr := &rowReader{r: r, size: size, rowType: rowType}
 	for i := range cols {
 		c := &cols[i]
 		l, ok := leaves[c.name]
@@ -97,6 +136,29 @@ func newRowReader(r io.ReaderAt, size int64, rowType reflect.Type) (*rowReader, 
 		rr.groups = append(rr.groups, group)
 	}
 	return rr, nil
+}
+
+// rowBytes returns the bytes one row occupies in a slice, with the struct a
+// pointer row points to.
+func (rr *rowReader) rowBytes() int64 {
+	n := rr.rowType.Size()
+	if rr.rowType.Kind() == reflect.Pointer {
+		n += rr.rowType.Elem().Size()
+	}
+	return int64(max(n, 1))
+}
+
+// declared returns the rows that the row groups not yet loaded declare.
+func (rr *rowReader) declared() int64 {
+	var n int64
+	for _, g := range rr.groups[rr.group:] {
+		n += min(max(g.i64(3), 0), math.MaxInt32)
+	}
+	return n
+}
+
+func (rr *rowReader) tooLarge() error {
+	return fmt.Errorf("%w: rows exceed the %d-byte limit of the codec; raise CodecConfig.MaxBytes or read the file with a Reader", errLimit, rr.limit)
 }
 
 // readError is a failure of the io.ReaderAt, which says nothing about the file.
@@ -247,10 +309,14 @@ func (rr *rowReader) read(rows reflect.Value) (int, error) {
 		} else {
 			row.SetZero()
 		}
+		rr.used += rr.rowBytes()
 		for i, b := range rr.bindings {
-			if err := rr.assign(b, &rr.chunks[i], row.FieldByIndex(b.col.index)); err != nil {
+			if err := rr.assign(b, rr.chunks[i], row.FieldByIndex(b.col.index)); err != nil {
 				return n, err
 			}
+		}
+		if rr.limit > 0 && rr.used > rr.limit {
+			return n, rr.tooLarge()
 		}
 		rr.row++
 		n++
@@ -269,11 +335,10 @@ func (rr *rowReader) load() error {
 		return errThrift
 	}
 	columns := g.list(1)
-	rr.chunks = make([]chunk, len(rr.bindings))
+	rr.chunks = make([]*chunk, len(rr.bindings))
 	for i, b := range rr.bindings {
 		if b.leaf == nil {
-			rr.chunks[i] = chunk{defined: make([]bool, rows)}
-			continue
+			continue // a missing column reads as nil without storing anything
 		}
 		if b.leaf.ordinal >= len(columns) {
 			return errThrift
@@ -289,185 +354,320 @@ func (rr *rowReader) load() error {
 	return nil
 }
 
-// readChunk reads and decodes every page of a column chunk.
-func (rr *rowReader) readChunk(meta tstruct, l *leaf, rows int) (chunk, error) {
+// readChunk reads the bytes of a column chunk of rows entries.
+func (rr *rowReader) readChunk(meta tstruct, l *leaf, rows int) (*chunk, error) {
 	start := meta.i64(9)
 	if meta.has(11) && meta.i64(11) > 0 && meta.i64(11) < start {
 		start = meta.i64(11)
 	}
 	size := meta.i64(7)
 	if start < 0 || size < 0 || size > maxPage*4 {
-		return chunk{}, errThrift
+		return nil, errThrift
+	}
+	if start > rr.size || size > rr.size-start {
+		return nil, fmt.Errorf("%w: column chunk exceeds the file", errThrift)
 	}
 	data := make([]byte, size)
 	if _, err := rr.r.ReadAt(data, start); err != nil {
-		return chunk{}, &readError{err}
+		return nil, &readError{err}
 	}
-	compression := int(meta.i32(4))
-	var c chunk
-	var dict *values
-	if l.optional {
-		c.defined = make([]bool, 0, rows)
+	return &chunk{leaf: l, tr: thriftReader{data: data}, compression: int(meta.i32(4)), left: rows}, nil
+}
+
+// entry advances to the next entry and reports whether it holds a value.
+func (c *chunk) entry() (bool, error) {
+	for c.entries == 0 {
+		if err := c.nextPage(); err != nil {
+			return false, err
+		}
 	}
-	read := 0
-	tr := thriftReader{data: data}
-	for read < rows {
-		header, err := tr.readStruct()
+	c.entries--
+	if c.levels == nil {
+		return true, nil
+	}
+	level, err := c.levels.next()
+	return level == 1, err
+}
+
+// value returns the index in c.vals of the value of the current entry.
+func (c *chunk) value() (int, error) {
+	if c.next == c.vals.len() {
+		if c.pending == 0 {
+			return 0, errEncoding
+		}
+		c.vals.reset()
+		n, err := c.page.fill(&c.vals, min(window, c.pending))
 		if err != nil {
-			return chunk{}, err
+			return 0, err
+		}
+		c.pending -= n
+		c.next = 0
+	}
+	c.next++
+	return c.next - 1, nil
+}
+
+// nextPage reads page headers up to the next data page, loading a dictionary
+// page on the way.
+func (c *chunk) nextPage() error {
+	for {
+		header, err := c.tr.readStruct()
+		if err != nil {
+			return err
 		}
 		compressed, raw := int(header.i32(3)), int(header.i32(2))
-		if compressed < 0 || compressed > len(data)-tr.pos || raw < 0 || raw > maxPage {
-			return chunk{}, errThrift
+		if compressed < 0 || compressed > len(c.tr.data)-c.tr.pos || raw < 0 || raw > maxPage {
+			return errThrift
 		}
-		page := data[tr.pos : tr.pos+compressed]
-		tr.pos += compressed
+		page := c.tr.data[c.tr.pos : c.tr.pos+compressed]
+		c.tr.pos += compressed
 		switch header.i32(1) {
 		case 2: // DICTIONARY_PAGE
-			body, err := decompress(compression, page, raw)
+			body, err := decompress(c.compression, page, raw)
 			if err != nil {
-				return chunk{}, err
+				return err
 			}
-			dict = &values{}
-			if err := decodePlain(dict, body, l.phys, l.length, int(header.sub(7).i32(1))); err != nil {
-				return chunk{}, err
+			// Entries of a zero-length type are all equal and occupy no
+			// bytes, so a dictionary holds at most one.
+			n := int(header.sub(7).i32(1))
+			if c.leaf.phys == typeFixed && c.leaf.length == 0 && n > 1 {
+				return fmt.Errorf("%w: dictionary of %d zero-length values", errEncoding, n)
+			}
+			c.dict = &values{}
+			if _, err := decodePlain(c.dict, body, c.leaf.phys, c.leaf.length, n); err != nil {
+				return err
 			}
 		case 0: // DATA_PAGE
 			h := header.sub(5)
-			body, err := decompress(compression, page, raw)
+			body, err := decompress(c.compression, page, raw)
 			if err != nil {
-				return chunk{}, err
+				return err
 			}
-			n := int(h.i32(1))
-			if n < 0 || n > rows-read {
-				return chunk{}, errEncoding
-			}
-			if l.optional {
+			var levels []byte
+			if c.leaf.optional {
 				if len(body) < 4 || int(binary.LittleEndian.Uint32(body)) > len(body)-4 {
-					return chunk{}, errEncoding
+					return errEncoding
 				}
 				size := int(binary.LittleEndian.Uint32(body))
-				if body, err = c.levels(body[4:4+size], body[4+size:], n); err != nil {
-					return chunk{}, err
-				}
+				levels, body = body[4:4+size], body[4+size:]
 			}
-			if err := c.decodeValues(body, int(h.i32(2)), l, dict, c.nonNull(n)); err != nil {
-				return chunk{}, err
-			}
-			read += n
+			return c.start(levels, body, int(h.i32(2)), int(h.i32(1)))
 		case 3: // DATA_PAGE_V2
 			h := header.sub(8)
 			n, repLen, defLen := int(h.i32(1)), int(h.i32(6)), int(h.i32(5))
-			if n < 0 || n > rows-read || repLen < 0 || defLen < 0 || repLen+defLen > len(page) {
-				return chunk{}, errEncoding
+			if repLen < 0 || defLen < 0 || repLen+defLen > len(page) || repLen+defLen > raw {
+				return errEncoding
 			}
 			levels := page[repLen : repLen+defLen]
 			body := page[repLen+defLen:]
 			if h.boolean(7, true) {
-				if body, err = decompress(compression, body, raw-repLen-defLen); err != nil {
-					return chunk{}, err
+				if body, err = decompress(c.compression, body, raw-repLen-defLen); err != nil {
+					return err
 				}
 			}
-			if l.optional {
-				if _, err := c.levels(levels, nil, n); err != nil {
-					return chunk{}, err
-				}
-			}
-			if err := c.decodeValues(body, int(h.i32(4)), l, dict, c.nonNull(n)); err != nil {
-				return chunk{}, err
-			}
-			read += n
+			return c.start(levels, body, int(h.i32(4)), n)
 		}
 	}
-	if !l.optional && c.vals.len() != rows {
-		return chunk{}, errEncoding
-	}
-	return c, nil
 }
 
-// levels appends the definition levels of n values and returns rest.
-func (c *chunk) levels(encoded, rest []byte, n int) ([]byte, error) {
-	levels, err := decodeHybrid(encoded, 1, n)
-	if err != nil {
-		return nil, err
+// start begins a data page of n entries. The definition levels are counted
+// run by run to learn how many values the page holds.
+func (c *chunk) start(levels, body []byte, encoding, n int) error {
+	if n < 0 || n > c.left {
+		return errEncoding
 	}
-	for _, l := range levels {
-		c.defined = append(c.defined, l == 1)
-	}
-	return rest, nil
-}
-
-// nonNull counts the defined values among the last n entries.
-func (c *chunk) nonNull(n int) int {
-	if c.defined == nil {
-		return n
-	}
-	count := 0
-	for _, d := range c.defined[len(c.defined)-n:] {
-		if d {
-			count++
-		}
-	}
-	return count
-}
-
-func (c *chunk) decodeValues(data []byte, encoding int, l *leaf, dict *values, n int) error {
-	switch encoding {
-	case encPlain:
-		return decodePlain(&c.vals, data, l.phys, l.length, n)
-	case encPlainDictionary, encRLEDictionary:
-		if dict == nil {
-			return fmt.Errorf("%w: dictionary page missing", errEncoding)
-		}
-		if n == 0 {
-			return nil
-		}
-		if len(data) == 0 {
-			return errEncoding
-		}
-		indexes, err := decodeHybrid(data[1:], int(data[0]), n)
-		if err != nil {
+	c.left -= n
+	values, defined := n, (*hybrid)(nil)
+	if c.leaf.optional {
+		defined, _ = newHybrid(levels, 1, n)
+		counter := *defined
+		var err error
+		if values, err = counter.count(1); err != nil {
 			return err
 		}
-		for _, i := range indexes {
-			if err := c.vals.appendIndex(dict, i); err != nil {
-				return err
+	}
+	page, err := newPageValues(body, encoding, c.leaf, c.dict, values)
+	if err != nil {
+		return err
+	}
+	c.levels, c.entries, c.pending, c.page = defined, n, values, page
+	c.vals.reset()
+	c.next = 0
+	return nil
+}
+
+// pageValues decodes the values of one data page in order.
+type pageValues interface {
+	// fill appends between 1 and n values to v; n is positive.
+	fill(v *values, n int) (int, error)
+}
+
+// newPageValues returns a decoder for the n values of a page in an encoding,
+// which must be able to hold the column's physical type.
+func newPageValues(data []byte, encoding int, l *leaf, dict *values, n int) (pageValues, error) {
+	switch encoding {
+	case encPlain:
+		return &plainValues{data, l.phys, l.length}, nil
+	case encPlainDictionary, encRLEDictionary:
+		if dict == nil {
+			return nil, fmt.Errorf("%w: dictionary page missing", errEncoding)
+		}
+		if n > 0 && len(data) == 0 {
+			return nil, errEncoding
+		}
+		var indexes *hybrid
+		if n > 0 {
+			var err error
+			if indexes, err = newHybrid(data[1:], int(data[0]), n); err != nil {
+				return nil, err
 			}
 		}
-		return nil
+		return &dictValues{indexes, dict}, nil
 	case encRLE:
 		if l.phys != typeBoolean || len(data) < 4 {
-			return errEncoding
+			return nil, errEncoding
 		}
-		bits, err := decodeHybrid(data[4:], 1, n)
-		for _, b := range bits {
-			c.vals.bools = append(c.vals.bools, b == 1)
-		}
-		return err
+		bits, _ := newHybrid(data[4:], 1, n)
+		return &boolValues{bits}, nil
 	case encDeltaBinary:
-		ints, _, err := decodeDeltaBinary(data, n)
-		if err == nil && len(ints) != n {
-			err = errEncoding
+		if l.phys != typeInt32 && l.phys != typeInt64 {
+			return nil, encodingMismatch(encoding, l)
 		}
-		if l.phys == typeInt32 {
-			for i := range ints {
-				ints[i] = int64(int32(ints[i]))
-			}
+		ints, err := newDelta(data, n)
+		if err != nil {
+			return nil, err
 		}
-		c.vals.ints = append(c.vals.ints, ints...)
-		return err
+		if ints.total != n {
+			return nil, errEncoding
+		}
+		return &intValues{ints, l.phys == typeInt32}, nil
 	case encDeltaLength:
-		b, _, err := decodeDeltaLength(data, n)
-		c.vals.bytes = append(c.vals.bytes, b...)
-		return err
+		if l.phys != typeByteArray {
+			return nil, encodingMismatch(encoding, l)
+		}
+		d, err := newDeltaLength(data, n)
+		if err != nil {
+			return nil, err
+		}
+		return &byteValues{d.next, -1}, nil
 	case encDeltaByteArray:
-		b, err := decodeDeltaByteArray(data, n)
-		c.vals.bytes = append(c.vals.bytes, b...)
-		return err
+		if l.phys != typeByteArray && l.phys != typeFixed {
+			return nil, encodingMismatch(encoding, l)
+		}
+		d, err := newDeltaByteArray(data, n)
+		if err != nil {
+			return nil, err
+		}
+		length := -1
+		if l.phys == typeFixed {
+			length = l.length
+		}
+		return &byteValues{d.next, length}, nil
 	case encByteStreamSplit:
-		return decodeByteStreamSplit(&c.vals, data, l.phys, l.length, n)
+		split, err := newByteStreamSplit(data, l.phys, l.length, n)
+		if err != nil {
+			return nil, err
+		}
+		return split, nil
 	}
-	return fmt.Errorf("parquet: unsupported encoding %d", encoding)
+	return nil, fmt.Errorf("parquet: unsupported encoding %d", encoding)
+}
+
+type plainValues struct {
+	data       []byte
+	typ        int
+	typeLength int
+}
+
+// fill decodes n values; the window keeps n a multiple of 8 for booleans
+// until the last part of a page.
+func (p *plainValues) fill(v *values, n int) (int, error) {
+	used, err := decodePlain(v, p.data, p.typ, p.typeLength, n)
+	p.data = p.data[used:]
+	return n, err
+}
+
+type dictValues struct {
+	indexes *hybrid
+	dict    *values
+}
+
+func (d *dictValues) fill(v *values, n int) (int, error) {
+	for range n {
+		i, err := d.indexes.next()
+		if err != nil {
+			return 0, err
+		}
+		if err := v.appendIndex(d.dict, i); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}
+
+type boolValues struct{ bits *hybrid }
+
+func (b *boolValues) fill(v *values, n int) (int, error) {
+	for range n {
+		bit, err := b.bits.next()
+		if err != nil {
+			return 0, err
+		}
+		v.bools = append(v.bools, bit == 1)
+	}
+	return n, nil
+}
+
+type intValues struct {
+	ints  *delta
+	int32 bool
+}
+
+func (d *intValues) fill(v *values, n int) (int, error) {
+	for range n {
+		x, err := d.ints.next()
+		if err != nil {
+			return 0, err
+		}
+		if d.int32 {
+			x = int64(int32(x))
+		}
+		v.ints = append(v.ints, x)
+	}
+	return n, nil
+}
+
+// byteValues collects variable-length values. It stops early once it holds
+// windowBytes, since each DELTA_BYTE_ARRAY value may repeat most of the page.
+type byteValues struct {
+	next   func() ([]byte, error)
+	length int // required length of FIXED_LEN_BYTE_ARRAY values, or -1
+}
+
+func (b *byteValues) fill(v *values, n int) (int, error) {
+	size := 0
+	for i := range n {
+		if size >= windowBytes {
+			return i, nil
+		}
+		value, err := b.next()
+		if err != nil {
+			return 0, err
+		}
+		if b.length >= 0 && len(value) != b.length {
+			return 0, fmt.Errorf("%w: value of %d bytes in a column of length %d", errEncoding, len(value), b.length)
+		}
+		v.bytes = append(v.bytes, value)
+		size += len(value)
+	}
+	return n, nil
+}
+
+// errLimit reports rows beyond the byte limit of a codec.
+var errLimit = errors.New("parquet: file too large")
+
+func encodingMismatch(encoding int, l *leaf) error {
+	return fmt.Errorf("%w: encoding %d cannot hold physical type %d", errEncoding, encoding, l.phys)
 }
 
 func decompress(codec int, data []byte, size int) ([]byte, error) {
@@ -480,6 +680,9 @@ func decompress(codec int, data []byte, size int) ([]byte, error) {
 	case 1:
 		return snappyDecode(data, size)
 	case 2:
+		if size < 0 || size > maxDeflateRatio*len(data) {
+			return nil, fmt.Errorf("%w: %d compressed bytes cannot hold %d", errEncoding, len(data), size)
+		}
 		z, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
 			return nil, err
@@ -502,18 +705,28 @@ func decompress(codec int, data []byte, size int) ([]byte, error) {
 
 // assign stores the next entry of column chunk c in dst.
 func (rr *rowReader) assign(b binding, c *chunk, dst reflect.Value) error {
-	if c.defined != nil && !c.defined[rr.row] {
+	defined := false
+	if b.leaf != nil {
+		var err error
+		if defined, err = c.entry(); err != nil {
+			return fmt.Errorf("parquet: column %q: %w", b.leaf.name, err)
+		}
+	}
+	if !defined {
 		if !b.col.optional {
 			return fmt.Errorf("parquet: column %q has a null in row %d; use a pointer field", b.col.name, rr.row)
 		}
 		dst.SetZero()
 		return nil
 	}
-	k := c.next
-	c.next++
+	k, err := c.value()
+	if err != nil {
+		return fmt.Errorf("parquet: column %q: %w", b.leaf.name, err)
+	}
 	if b.col.optional {
 		dst.Set(reflect.New(b.col.elem))
 		dst = dst.Elem()
+		rr.used += int64(b.col.elem.Size())
 	}
 	v, l := &c.vals, b.leaf
 	switch {
@@ -538,8 +751,10 @@ func (rr *rowReader) assign(b binding, c *chunk, dst reflect.Value) error {
 	case dst.CanFloat():
 		dst.SetFloat(v.floats[k])
 	case dst.Kind() == reflect.String:
+		rr.used += int64(len(v.bytes[k]))
 		dst.SetString(string(v.bytes[k]))
 	case dst.Kind() == reflect.Slice:
+		rr.used += int64(len(v.bytes[k]))
 		dst.SetBytes(append([]byte{}, v.bytes[k]...))
 	case dst.Kind() == reflect.Array:
 		reflect.Copy(dst, reflect.ValueOf(v.bytes[k]))

@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -350,11 +351,25 @@ func FuzzReader(f *testing.F) {
 	}
 	small, _ := parquet.Codec.Marshal(sampleRows(3))
 	f.Add(small)
+	malformed := parquet.MalformedFiles()
+	for _, m := range malformed {
+		f.Add(m.Data)
+	}
+	// A small file may declare up to the codec's limit of rows, which
+	// decode one by one; a lower limit keeps each input fast.
+	bounded, err := parquet.NewCodec(parquet.CodecConfig{MaxBytes: 1 << 24})
+	if err != nil {
+		f.Fatal(err)
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var rows []fixtureRow
-		_ = parquet.Codec.Unmarshal(data, &rows)
+		_ = bounded.Unmarshal(data, &rows)
 		var all []allTypes
-		_ = parquet.Codec.Unmarshal(data, &all)
+		_ = bounded.Unmarshal(data, &all)
+		// The row types of the malformed files reach their single columns.
+		for _, m := range malformed {
+			_ = m.Read(data)
+		}
 	})
 }
 
@@ -395,6 +410,214 @@ func TestCorruptFiles(t *testing.T) {
 	// A truncated file is reported by the io.ReaderAt.
 	if _, err := parquet.NewReader[fixtureRow](bytes.NewReader(good[:len(good)/2]), int64(len(good))); err == nil {
 		t.Error("accepted a file shorter than its size")
+	}
+}
+
+// countingReader records the bytes requested from a file.
+type countingReader struct {
+	r         io.ReaderAt
+	requested int64
+}
+
+func (c *countingReader) ReadAt(p []byte, off int64) (int, error) {
+	c.requested += int64(len(p))
+	return c.r.ReadAt(p, off)
+}
+
+// Hostile metadata and pages fail with an error before the reader allocates
+// what they claim: memory follows the bytes of the file, not its headers.
+func TestMalformedFiles(t *testing.T) {
+	for _, m := range parquet.MalformedFiles() {
+		t.Run(m.Name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			err := m.Read(m.Data)
+			runtime.ReadMemStats(&after)
+			if err == nil || !strings.Contains(err.Error(), m.Want) {
+				t.Fatalf("got %v, want an error containing %q", err, m.Want)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
+				t.Fatalf("allocated %d MiB for a %d-byte file", allocated>>20, len(m.Data))
+			}
+		})
+	}
+	// A chunk that claims 4 GiB is never requested from the file.
+	m := parquet.MalformedFiles()[0]
+	r := &countingReader{r: bytes.NewReader(m.Data)}
+	rows, err := parquet.NewReader[struct{ A int64 }](r, int64(len(m.Data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rows.Read(make([]struct{ A int64 }, 1)); err == nil || r.requested > int64(len(m.Data)) {
+		t.Fatalf("requested %d bytes of a %d-byte file: %v", r.requested, len(m.Data), err)
+	}
+}
+
+// A page can repeat a value millions of times in a few bytes, as writers do
+// for constant and sparse columns. Readers expand the repeats only as rows
+// use them, so memory follows the batch, and Unmarshal decodes such files up
+// to its byte limit.
+func TestRepeatedValues(t *testing.T) {
+	seven := int64(7)
+	for _, kind := range []string{"dictionary", "delta", "null"} {
+		t.Run(kind, func(t *testing.T) {
+			want := struct{ A *int64 }{&seven}
+			if kind == "null" {
+				want.A = nil
+			}
+			huge := parquet.RepeatedFile(kind, math.MaxInt32)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			r, err := parquet.NewReader[struct{ A *int64 }](bytes.NewReader(huge), int64(len(huge)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch := make([]struct{ A *int64 }, 1024)
+			for range 4 {
+				n, err := r.Read(batch)
+				if n != len(batch) || err != nil {
+					t.Fatalf("Read = %d, %v", n, err)
+				}
+				for _, row := range batch {
+					if !reflect.DeepEqual(row, want) {
+						t.Fatalf("row = %+v", row)
+					}
+				}
+			}
+			runtime.ReadMemStats(&after)
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
+				t.Fatalf("allocated %d MiB to read 4096 rows of a %d-byte file", allocated>>20, len(huge))
+			}
+			err = parquet.Codec.Unmarshal(huge, new([]struct{ A *int64 }))
+			if !errors.Is(err, codec.ErrMalformed) || !strings.Contains(err.Error(), "limit") {
+				t.Fatalf("Unmarshal of %d rows: %v", math.MaxInt32, err)
+			}
+
+			const rows = 100_000
+			var got []struct{ A *int64 }
+			if err := parquet.Codec.Unmarshal(parquet.RepeatedFile(kind, rows), &got); err != nil || len(got) != rows {
+				t.Fatalf("Unmarshal = %d rows, %v", len(got), err)
+			}
+			if !reflect.DeepEqual(got[rows-1], want) {
+				t.Fatalf("last row = %+v", got[rows-1])
+			}
+		})
+	}
+}
+
+// Files from the writer decode with the default limit of Unmarshal, however
+// well they compress, and MaxBytes moves the limit.
+func TestUnmarshalLimit(t *testing.T) {
+	type sparse struct {
+		ID    int64
+		Label string
+		Note  *string
+		Flag  bool
+	}
+	const rows = 300_000 // more than a default row group
+	in := make([]sparse, rows)
+	for i := range in {
+		in[i] = sparse{ID: int64(i), Label: "constant label"}
+	}
+	in[rows-1].Note = new("last")
+	for _, cfg := range []parquet.WriterConfig{{Compression: parquet.Gzip}, {RowGroupSize: rows}, {Compression: parquet.Uncompressed, RowGroupSize: 1000}} {
+		c, err := parquet.NewCodec(parquet.CodecConfig{Writer: cfg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := c.Marshal(&in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []sparse
+		if err := parquet.Codec.Unmarshal(data, &out); err != nil || !reflect.DeepEqual(out, in) {
+			t.Fatalf("%+v: %d-byte file read as %d rows, %v", cfg, len(data), len(out), err)
+		}
+		// The declared rows alone exceed a small limit; a limit that the rows
+		// fit but their strings do not stops while decoding.
+		size := int64(reflect.TypeFor[sparse]().Size())
+		for _, limit := range []int64{1 << 20, rows*size + 1000} {
+			small, err := parquet.NewCodec(parquet.CodecConfig{MaxBytes: limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := small.Unmarshal(data, &out); !errors.Is(err, codec.ErrMalformed) || !strings.Contains(err.Error(), "limit") {
+				t.Fatalf("limit %d: %v", limit, err)
+			}
+		}
+		roomy, _ := parquet.NewCodec(parquet.CodecConfig{MaxBytes: rows * (size + 32)})
+		if err := roomy.Unmarshal(data, &out); err != nil || len(out) != rows {
+			t.Fatalf("roomy limit: %d rows, %v", len(out), err)
+		}
+	}
+	for _, cfg := range []parquet.CodecConfig{{MaxBytes: -1}, {Writer: parquet.WriterConfig{RowGroupSize: -1}}, {Writer: parquet.WriterConfig{Compression: 9}}} {
+		if _, err := parquet.NewCodec(cfg); err == nil {
+			t.Errorf("NewCodec(%+v) accepted", cfg)
+		}
+	}
+	gz, _ := parquet.NewCodec(parquet.CodecConfig{Writer: parquet.WriterConfig{Compression: parquet.Gzip}})
+	data, err := gz.Marshal([]sparse{{ID: 1}})
+	if _, codecs, _ := parquet.Layout(data); err != nil || codecs[0] != 2 {
+		t.Fatalf("codec ids = %v, %v", codecs, err)
+	}
+}
+
+// Errors about the file match codec.ErrMalformed; failures of the
+// io.ReaderAt and a closed reader do not.
+func TestErrorClasses(t *testing.T) {
+	for _, m := range parquet.MalformedFiles() {
+		if err := m.Read(m.Data); !errors.Is(err, codec.ErrMalformed) {
+			t.Errorf("%s: %v does not match ErrMalformed", m.Name, err)
+		}
+	}
+	good, _ := parquet.Codec.Marshal(sampleRows(3))
+	failing := failingReader{bytes.NewReader(good), int64(len(good) - 8)}
+	if _, err := parquet.NewReader[allTypes](failing, int64(len(good))); err == nil || errors.Is(err, codec.ErrMalformed) || !errors.Is(err, errDisk) {
+		t.Fatalf("read failure = %v", err)
+	}
+	failing.at = 4 // the first column chunk
+	r, err := parquet.NewReader[allTypes](failing, int64(len(good)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Read(make([]allTypes, 1)); errors.Is(err, codec.ErrMalformed) || !errors.Is(err, errDisk) {
+		t.Fatalf("chunk read failure = %v", err)
+	}
+	if err := parquet.Codec.Unmarshal(good, new([]chan int)); !errors.Is(err, codec.ErrUnsupportedType) || errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("unsupported row = %v", err)
+	}
+}
+
+var errDisk = errors.New("disk failure")
+
+// failingReader fails the reads that start at offset at.
+type failingReader struct {
+	r  io.ReaderAt
+	at int64
+}
+
+func (f failingReader) ReadAt(p []byte, off int64) (int, error) {
+	if off == f.at {
+		return 0, errDisk
+	}
+	return f.r.ReadAt(p, off)
+}
+
+// Reading a closed reader returns an error, also in the middle of a row group.
+func TestReadAfterClose(t *testing.T) {
+	data, _ := parquet.Codec.Marshal(sampleRows(10))
+	r, err := parquet.NewReader[allTypes](bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.Read(make([]allTypes, 3)); n != 3 || err != nil {
+		t.Fatalf("Read = %d, %v", n, err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.Read(make([]allTypes, 3)); n != 0 || err == nil || errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("Read after Close = %d, %v", n, err)
 	}
 }
 

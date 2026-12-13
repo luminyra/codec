@@ -70,11 +70,25 @@ Use a struct with `avro` tags or a string-keyed map for a record. A pointer can 
 
 ### Parquet
 
-`parquet.Codec` writes a slice of flat structs as a complete file and reads into a pointer to a row slice. Pointer fields represent nullable columns. A `time.Time` field stores a UTC timestamp in microseconds by default. Add `timestamp(millisecond)`, `timestamp(nanosecond)` or `date` to its `parquet` tag to change the representation. A `timestamp(nanosecond)` field accepts times from 1677 to 2262 and returns an error for others, including the zero `time.Time`.
+`parquet.Codec` writes a slice of flat structs as a complete file and reads into a pointer to a row slice. Pointer fields represent nullable columns. A `time.Time` field stores a UTC timestamp in microseconds by default. Add `timestamp(millisecond)`, `timestamp(nanosecond)` or `date` to its `parquet` tag to change the representation.
 
 For large exports, create a writer with `parquet.NewWriter[T]`, which returns an error for an unsupported row type or configuration, pass successive slices to `Write`, then call `Close` to flush the last row group and file footer. The default row group holds 131,072 rows. `WriterConfig.Compression` defaults to `parquet.Snappy` and also accepts `parquet.Gzip` and `parquet.Uncompressed`.
 
-`parquet.NewReader[T]` takes an `io.ReaderAt` and the file size. It reads selected columns by name from version 1 and 2 data pages, including dictionary, RLE, delta and byte-stream-split encodings and legacy INT96 timestamps. Requesting a nested or repeated column, or reading a column compressed with Zstandard, returns an error.
+`parquet.NewReader[T]` takes an `io.ReaderAt` and the file size. It reads selected columns by name from version 1 and 2 data pages, including dictionary, RLE, delta and byte-stream-split encodings and legacy INT96 timestamps. Requesting a nested or repeated column, or reading a column compressed with Zstandard, returns an error. Malformed files return an error: column chunks must lie within the file size, and a compressed page cannot claim more output than Snappy or Gzip can produce from its bytes. A reader decompresses one page of each column at a time and expands repeated values only as rows use them, so its memory follows the file and the batch passed to `Read`, even when a few bytes declare billions of rows.
+
+`parquet.Codec.Unmarshal` materializes the whole file, so it fills at most the larger of 1 GiB and 64 times the file size, counting rows and the bytes of string and `[]byte` fields. Use `parquet.NewCodec(parquet.CodecConfig{MaxBytes: n})` to change that bound, or read large files with `parquet.NewReader`. `Codec.Marshal` accepts a slice or a pointer to one. A `timestamp(nanosecond)` field accepts times from 1677 to 2262 and returns an error for others, including the zero `time.Time`.
+
+#### Untrusted Parquet input
+
+The default `parquet.Codec` lets each `Unmarshal` call fill up to 1 GiB, which suits files your own services write. **For payloads from other senders, such as messages consumed with `github.com/luminyra/dove`, register a codec with a lower `MaxBytes`.** A good starting point is about 16 times the transport's message size limit: for example 16 MiB for the NATS default `max_payload` of 1 MiB. Every concurrent handler can hold that much, so multiply by the consumer's concurrency to get the worst case. Files over the bound fail with an error matching `codec.ErrMalformed`, which dove treats as a permanent failure.
+
+```go
+reports, err := parquet.NewCodec(parquet.CodecConfig{MaxBytes: 16 << 20})
+if err != nil {
+	return err
+}
+payloads, err := codec.NewRegistry(json.Lenient, reports)
+```
 
 ## Encoding behavior
 

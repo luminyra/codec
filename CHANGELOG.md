@@ -11,6 +11,7 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 ### Added
 
 - Added `codec.ErrMalformed`, with the machine-readable code `CODEC_MALFORMED`. Every decoding error of the formats in this repository now matches either `ErrMalformed` (invalid or truncated input, a value that does not fit its field, input beyond a decoding limit) or `ErrUnsupportedType` (a Go type the format cannot hold, or a target that is not a non-nil pointer), so a consumer can tell bad data from programming errors with `errors.Is`. Only failures of the `io.ReaderAt` behind a Parquet reader match neither.
+- Added `parquet.NewCodec` and `parquet.CodecConfig`, which set the writer configuration of `Marshal` and the `MaxBytes` bound of `Unmarshal`.
 - Added `avro.Config.MaxCollection`, the item limit for arrays whose items occupy no bytes. Zero keeps 10,000.
 - Added `codec.New`, which adapts a content type and a pair of marshal and unmarshal functions to `codec.Codec`.
 - Added `codec.Decode[T]`, which decodes into a new `T` and returns it. For a pointer type it allocates the value it points to.
@@ -19,12 +20,15 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 ### Changed
 
 - `codec.ErrUnsupportedType` is created with `errs.Sentinel`, so it no longer records the stack and time of package initialization.
+- **Behavior change:** `parquet.Codec.Unmarshal` fills at most the larger of 1 GiB and 64 times the file size, counting rows, pointer field values and the bytes of string and `[]byte` fields. A file whose row groups declare more rows than fit is rejected before decoding. Raise the bound with `parquet.NewCodec`, or read large files with `parquet.NewReader`, whose memory follows its batch.
+- Parquet readers decompress one page of each column at a time and decode at most 1,024 values ahead of the rows, instead of decoding a whole row group first. A corrupt page therefore fails when `Read` reaches its rows, so `Read` may return rows before the error.
 - **Behavior change:** Avro unions encode a value in the branch of its own Go type first (`double` for `float64`, `long` for `int64`, the record named like the struct, `bytes` for `[]byte`), then in the first branch that holds it without loss. Previously the first branch that accepted the value won, which rounded a `float64` to `float` and dropped struct fields missing from an earlier record branch. Decoding without a reader schema uses the branch the data was written in, and a reader union prefers a branch of the writer's type and full name to an earlier one that matches by promotion or short name.
 - **Behavior change:** Avro maps have no fixed entry limit; a block cannot claim more entries than bytes remain. Previously maps beyond 10,000 entries could be written but not read. Arrays of zero-width items keep their limit, which `Marshal` now applies as well.
 - Avro union field defaults may match any branch, as Avro 1.12 specifies; the first branch that matches holds the default.
 - MessagePack decodes an integer into a float field when the field represents it exactly, as JavaScript encoders write whole numbers as integers.
 - JSON `null` sets a `time.Duration` field to zero instead of returning an error.
 - TOML and YAML errors start with `toml:` and `yaml:` like those of the other formats. Avro type errors when encoding now end with `codec: unsupported type`.
+- `parquet.Codec.Marshal` accepts a pointer to a slice, as `Unmarshal` requires one.
 - proto: decoding errors match `codec.ErrMalformed`, which requires the next root release. The module no longer imports an internal package of the root module, so a later root release cannot break a released proto version.
 - MessagePack caches the fields of each struct type. TOML and YAML cache them too, which halves the time of decoding into structs.
 - MessagePack, TOML, YAML, Avro and Parquet share one parser for struct tags, so names, `-`, options and duplicate fields follow the same rules in each format. The rules themselves are unchanged.
@@ -33,11 +37,15 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 
 ### Fixed
 
+- Parquet readers no longer expand an RLE run, a zero-width bit-packed run or a zero-width delta miniblock into memory for every value it repeats, which let a file of a few dozen bytes demand gigabytes. A dictionary of a zero-length type cannot declare more than one entry.
+- Reading a `parquet.Reader` after `Close` returns an error instead of panicking.
 - A Parquet `timestamp(nanosecond)` field outside 1677 to 2262, including the zero `time.Time`, returns an error from `Write` instead of storing a different instant. The writer no longer allocates a map for each timestamp.
 - Avro rejects a struct with two fields of the same Avro name, as an `ErrUnsupportedType` error, instead of encoding the last one silently.
 - Avro `time-millis` and `timestamp-nanos` values outside the range of their encoding return an error instead of writing data that cannot be read back or a different instant.
 - Avro, TOML, YAML and the Parquet metadata reader limit nesting, so a deep or unclosed document returns an error instead of ending the process with a stack overflow. Avro, TOML and YAML allow 512 levels when decoding and encoding, as MessagePack does, which also stops cyclic Go values in Avro. Parquet metadata allows 32 levels of structs, lists, sets and maps together.
 - Avro reports the field path of a decoding failure once, as `(field R.next > R.id at byte 4)`, instead of formatting the message again at every record. TOML and YAML render the key path only for errors, so decoding a valid deep document no longer builds a string per value.
+- Parquet readers reject malformed files with an error instead of panicking: a delta encoding that cannot hold the column's physical type, a value count that differs from the defined entries, a delta block header of more than 4,096 values, and version 2 page levels longer than the page.
+- Parquet readers allocate memory in proportion to the file. A column chunk must lie within the file size, a missing optional column stores nothing per row, a compressed page cannot claim more than Snappy (22:1) or Deflate (1032:1) can produce, and values declared by headers are no longer allocated before they are decoded.
 
 ## [proto 0.1.0] - 2026-12-09
 

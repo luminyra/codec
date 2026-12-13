@@ -12,7 +12,12 @@
 // RLE, delta and byte-stream-split encodings, legacy INT96 timestamps, and
 // Snappy, Gzip or uncompressed pages. Nested and repeated columns, and other
 // compression codecs, return an error when a row type asks for them.
-// Malformed files return an error matching [codec.ErrMalformed].
+// Malformed files return an error matching [codec.ErrMalformed]. Column
+// chunks must lie within the file, and a compressed page cannot claim more
+// than its codec can produce from its bytes. Readers decompress one page of a
+// column at a time and expand repeated values only as rows use them, so their
+// memory follows the bytes of the file and the rows requested, whatever
+// counts its headers declare.
 package parquet
 
 import (
@@ -27,20 +32,53 @@ import (
 )
 
 // Codec reads and writes complete Parquet files. Marshal accepts a slice of
-// records, and Unmarshal fills a pointer to a slice, matching columns by name.
+// records or a pointer to one, and Unmarshal fills a pointer to a slice,
+// matching columns by name. Unmarshal fills at most the default MaxBytes of
+// [CodecConfig].
 var Codec codec.Codec = fileCodec{}
 
-type fileCodec struct{}
+// CodecConfig configures a codec created with [NewCodec].
+type CodecConfig struct {
+	// Writer controls the files that Marshal writes.
+	Writer WriterConfig
+	// MaxBytes bounds the memory that Unmarshal fills: the rows of the slice,
+	// the values of pointer fields, and the bytes of string and []byte
+	// fields. A small file can declare billions of rows, or repeat a long
+	// value in every row, so Unmarshal rejects a file whose row groups
+	// declare more rows than fit before decoding any, and stops with an error
+	// once its values exceed the bound. Zero allows the larger of 1 GiB and
+	// 64 times the size of the file. Use a [Reader] for files beyond it; its
+	// memory follows the batch passed to Read.
+	MaxBytes int64
+}
+
+// NewCodec returns a codec that writes files with cfg.Writer and bounds
+// Unmarshal by cfg.MaxBytes. It returns an error for a negative MaxBytes or
+// an invalid writer configuration.
+func NewCodec(cfg CodecConfig) (codec.Codec, error) {
+	if cfg.MaxBytes < 0 {
+		return nil, errors.New("parquet: MaxBytes must be non-negative")
+	}
+	if _, err := newRowWriter(io.Discard, reflect.TypeFor[struct{ A int }](), cfg.Writer); err != nil {
+		return nil, err
+	}
+	return fileCodec(cfg), nil
+}
+
+type fileCodec CodecConfig
 
 func (fileCodec) ContentType() string { return "application/vnd.apache.parquet" }
 
-func (fileCodec) Marshal(v any) ([]byte, error) {
+func (c fileCodec) Marshal(v any) ([]byte, error) {
 	rows := reflect.ValueOf(v)
+	if rows.Kind() == reflect.Pointer && !rows.IsNil() && rows.Elem().Kind() == reflect.Slice {
+		rows = rows.Elem()
+	}
 	if rows.Kind() != reflect.Slice {
 		return nil, fmt.Errorf("parquet: expected a slice, got %T: %w", v, codec.ErrUnsupportedType)
 	}
 	var out bytes.Buffer
-	w, err := newRowWriter(&out, rows.Type().Elem(), WriterConfig{})
+	w, err := newRowWriter(&out, rows.Type().Elem(), c.Writer)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +95,7 @@ func (c fileCodec) Unmarshal(data []byte, v any) error {
 	return classify(c.unmarshal(data, v))
 }
 
-func (fileCodec) unmarshal(data []byte, v any) error {
+func (c fileCodec) unmarshal(data []byte, v any) error {
 	dest := reflect.ValueOf(v)
 	if dest.Kind() != reflect.Pointer || dest.IsNil() || dest.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("parquet: expected a pointer to a slice, got %T: %w", v, codec.ErrUnsupportedType)
@@ -66,6 +104,13 @@ func (fileCodec) unmarshal(data []byte, v any) error {
 	r, err := newRowReader(bytes.NewReader(data), int64(len(data)), sliceType.Elem())
 	if err != nil {
 		return err
+	}
+	r.limit = c.MaxBytes
+	if r.limit == 0 {
+		r.limit = max(1<<30, 64*int64(len(data)))
+	}
+	if r.declared() > r.limit/r.rowBytes() {
+		return r.tooLarge()
 	}
 	rows := reflect.MakeSlice(sliceType, 0, 0)
 	batch := reflect.MakeSlice(sliceType, 1024, 1024)
@@ -139,7 +184,10 @@ func classify(err error) error {
 }
 
 // Reader reads successive batches of rows from a Parquet file.
-type Reader[T any] struct{ rows *rowReader }
+type Reader[T any] struct {
+	rows   *rowReader
+	closed bool
+}
 
 // NewReader opens a file of size bytes and projects its columns onto the
 // exported fields of T by name. Additional file columns are ignored. A field
@@ -149,18 +197,23 @@ func NewReader[T any](r io.ReaderAt, size int64) (*Reader[T], error) {
 	if err != nil {
 		return nil, classify(err)
 	}
-	return &Reader[T]{rows}, nil
+	return &Reader[T]{rows: rows}, nil
 }
 
-// Read fills rows and returns the count read. It may return rows and io.EOF together.
-// It holds one row group of the selected columns in memory.
+// Read fills rows and returns the count read. It may return rows and io.EOF
+// together. It holds the selected column chunks of one row group in memory,
+// with one decompressed page of each.
 func (r *Reader[T]) Read(rows []T) (int, error) {
+	if r.closed {
+		return 0, errors.New("parquet: reader is closed")
+	}
 	n, err := r.rows.read(reflect.ValueOf(rows))
 	return n, classify(err)
 }
 
-// Close releases the reader's resources. The caller owns the underlying file.
+// Close releases the reader's resources; Read then returns an error. The
+// caller owns the underlying file.
 func (r *Reader[T]) Close() error {
-	r.rows.chunks, r.rows.groups = nil, nil
+	r.rows.chunks, r.rows.groups, r.closed = nil, nil, true
 	return nil
 }

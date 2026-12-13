@@ -11,7 +11,11 @@ import (
 var errSnappy = errors.New("parquet: corrupt Snappy data")
 
 // snappyDecode decompresses src, whose uncompressed length must equal size.
+// A size that src cannot produce is rejected before allocating.
 func snappyDecode(src []byte, size int) ([]byte, error) {
+	if size < 0 || size > maxSnappyRatio*len(src) {
+		return nil, errSnappy
+	}
 	n, k := binary.Uvarint(src)
 	if k <= 0 || n != uint64(size) {
 		return nil, errSnappy
