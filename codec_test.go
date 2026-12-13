@@ -134,6 +134,72 @@ func TestErrorClasses(t *testing.T) {
 	}
 }
 
+// The formats share one implementation of struct tags. These cases pin the
+// rules each format has always applied: "-" skips a field everywhere, a
+// repeated name is an error, and MessagePack, TOML and YAML promote the
+// fields of an untagged embedded struct while Avro and Parquet treat it as
+// one field.
+func TestStructTagRules(t *testing.T) {
+	type Base struct {
+		ID   int64 `msgpack:"id" toml:"id" yaml:"id"`
+		Kind string
+	}
+	type row struct {
+		Base
+		Kind string `msgpack:"Kind" toml:"Kind" yaml:"Kind" avro:"Kind" parquet:"Kind"`
+		Name string `msgpack:"name" toml:"name" yaml:"name" avro:"name" parquet:"name"`
+		Skip string `msgpack:"-" toml:"-" yaml:"-" avro:"-" parquet:"-"`
+	}
+	type dup struct {
+		A string `msgpack:"x" toml:"x" yaml:"x" avro:"x" parquet:"x"`
+		B string `msgpack:"x" toml:"x" yaml:"x" avro:"x" parquet:"x"`
+	}
+	in := row{Base{7, "base"}, "direct", "n", "secret"}
+	for _, c := range []codec.Codec{msgpack.Codec, toml.Codec, yaml.Codec} {
+		data, err := c.Marshal(in)
+		if err != nil {
+			t.Fatalf("%s: %v", c.ContentType(), err)
+		}
+		var out row
+		if err := c.Unmarshal(data, &out); err != nil || out.ID != 7 || out.Kind != "direct" || out.Base.Kind != "" || out.Skip != "" {
+			t.Errorf("%s: promoted round trip = %+v, %v", c.ContentType(), out, err)
+		}
+		if _, err := c.Marshal(dup{"a", "b"}); !errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("%s: repeated name = %v", c.ContentType(), err)
+		}
+	}
+	// Avro binds an embedded struct by its Go name; the schema has no "Base".
+	a, err := avro.New(avro.Config{Schema: `{"type":"record","name":"R","fields":[
+		{"name":"Kind","type":"string"},{"name":"name","type":"string"},{"name":"Skip","type":"string","default":""}]}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := a.Marshal(in)
+	var out row
+	if err != nil || a.Unmarshal(data, &out) != nil || out.Kind != "direct" || out.ID != 0 || out.Skip != "" {
+		t.Errorf("avro round trip = %+v, %v", out, err)
+	}
+	if _, err := a.Marshal(dup{}); !errors.Is(err, codec.ErrUnsupportedType) {
+		t.Errorf("avro repeated name = %v", err)
+	}
+	// Parquet rejects the embedded struct as a column of struct type, and a
+	// repeated column name.
+	for _, v := range []any{[]row{in}, []dup{{}}} {
+		if _, err := parquet.Codec.Marshal(v); !errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("parquet %T = %v", v, err)
+		}
+	}
+	type flat struct {
+		Name string `parquet:"name"`
+		Skip string `parquet:"-"`
+	}
+	data, err = parquet.Codec.Marshal([]flat{{"n", "secret"}})
+	var rows []flat
+	if err != nil || parquet.Codec.Unmarshal(data, &rows) != nil || rows[0] != (flat{Name: "n"}) {
+		t.Errorf("parquet skip = %+v, %v", rows, err)
+	}
+}
+
 func TestNewAndDecode(t *testing.T) {
 	type order struct {
 		ID int `json:"id"`

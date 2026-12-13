@@ -3,10 +3,10 @@ package parquet
 import (
 	"fmt"
 	"reflect"
-	"strings"
 	"time"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/fields"
 )
 
 // Converted (legacy) types and logical type union field IDs used here.
@@ -62,6 +62,10 @@ func unsupportedRow(t reflect.Type, format string, args ...any) error {
 	return fmt.Errorf("parquet: %v: %s: %w", t, fmt.Sprintf(format, args...), codec.ErrUnsupportedType)
 }
 
+// spec reads parquet tags, whose options choose the representation, so
+// "-,date" names a column "-". Embedded structs are fields of their own.
+var spec = fields.Spec{Tag: "parquet", DashOptions: true}
+
 // columnsOf derives the columns of a row type: a struct or pointer to a
 // struct whose exported fields are flat values or pointers to them.
 func columnsOf(t reflect.Type) ([]column, error) {
@@ -74,18 +78,8 @@ func columnsOf(t reflect.Type) ([]column, error) {
 	}
 	var cols []column
 	seen := map[string]bool{}
-	for f := range record.Fields() {
-		if !f.IsExported() {
-			continue
-		}
-		tag := strings.Split(f.Tag.Get("parquet"), ",")
-		if tag[0] == "-" && len(tag) == 1 {
-			continue
-		}
-		c := column{name: tag[0], index: f.Index, elem: f.Type}
-		if c.name == "" {
-			c.name = f.Name
-		}
+	for _, f := range fields.Of(record, &spec).List {
+		c := column{name: f.Name, index: f.Index, elem: f.Field.Type}
 		if seen[c.name] {
 			return nil, unsupportedRow(t, "column %q is defined twice", c.name)
 		}
@@ -93,8 +87,8 @@ func columnsOf(t reflect.Type) ([]column, error) {
 		if c.elem.Kind() == reflect.Pointer {
 			c.optional, c.elem = true, c.elem.Elem()
 		}
-		if err := c.physical(tag[1:]); err != nil {
-			return nil, unsupportedRow(t, "field %s: %v", f.Name, err)
+		if err := c.physical(f.Options); err != nil {
+			return nil, unsupportedRow(t, "field %s: %v", f.Field.Name, err)
 		}
 		cols = append(cols, c)
 	}

@@ -8,10 +8,11 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/fields"
 )
 
 // Codec encodes MessagePack data with the application/vnd.msgpack content type.
@@ -137,9 +138,12 @@ func (out *output) value(v reflect.Value, depth int) error {
 		if err != nil {
 			return err
 		}
-		fields = slices.DeleteFunc(fields, func(f field) bool {
-			return f.omitEmpty && empty(v.FieldByIndex(f.index))
-		})
+		if slices.ContainsFunc(fields, func(f field) bool { return f.omitEmpty }) {
+			// The cached field list is shared, so omit fields from a copy.
+			fields = slices.DeleteFunc(slices.Clone(fields), func(f field) bool {
+				return f.omitEmpty && empty(v.FieldByIndex(f.index))
+			})
+		}
 		if err := out.header(len(fields), 0x80, 16, 0xde); err != nil {
 			return err
 		}
@@ -179,52 +183,40 @@ type field struct {
 	omitEmpty bool
 }
 
+// structFields caches the fields of each struct type, or the error that
+// describes its conflicting fields.
+var structFields sync.Map // reflect.Type -> fieldSet
+
+type fieldSet struct {
+	fields []field
+	err    error
+}
+
+// spec promotes the fields of an untagged embedded struct unless it has its
+// own encoding, as a time.Time or a binary marshaler does.
+var spec = fields.Spec{Tag: "msgpack", Promote: func(t reflect.Type) bool {
+	return t != reflect.TypeFor[time.Time]() && !reflect.PointerTo(t).Implements(reflect.TypeFor[encoding.BinaryMarshaler]())
+}}
+
+// fieldsOf returns the serialized fields of a struct type, sorted by name.
 // An untagged embedded struct promotes its fields. As with the configuration
-// codecs, a direct field shadows a deeper field of the same serialized name.
+// codecs, a direct field shadows a deeper field of the same serialized name,
+// and two fields that tie at the shallowest depth are an error.
 func fieldsOf(t reflect.Type) ([]field, error) {
-	var fields []field
-	var walk func(reflect.Type, []int)
-	walk = func(t reflect.Type, index []int) {
-		for f := range t.Fields() {
-			name, opts, _ := strings.Cut(f.Tag.Get("msgpack"), ",")
-			if name == "-" {
-				continue
-			}
-			path := append(index[:len(index):len(index)], f.Index...)
-			if f.Anonymous && name == "" && f.Type.Kind() == reflect.Struct &&
-				f.Type != reflect.TypeFor[time.Time]() && !reflect.PointerTo(f.Type).Implements(reflect.TypeFor[encoding.BinaryMarshaler]()) {
-				walk(f.Type, path)
-				continue
-			}
-			if !f.IsExported() {
-				continue
-			}
-			if name == "" {
-				name = f.Name
-			}
-			fields = append(fields, field{name, path, slices.Contains(strings.Split(opts, ","), "omitempty")})
-		}
+	if cached, ok := structFields.Load(t); ok {
+		set := cached.(fieldSet)
+		return set.fields, set.err
 	}
-	walk(t, nil)
-	slices.SortStableFunc(fields, func(a, b field) int {
-		if a.name != b.name {
-			return strings.Compare(a.name, b.name)
+	var set fieldSet
+	for _, f := range fields.Of(t, &spec).Sorted {
+		if f.Ambiguous {
+			set = fieldSet{err: fmt.Errorf("msgpack: conflicting fields for %q in %s: %w", f.Name, t, codec.ErrUnsupportedType)}
+			break
 		}
-		return len(a.index) - len(b.index)
-	})
-	visible := fields[:0]
-	for len(fields) != 0 {
-		one := fields[0]
-		fields = fields[1:]
-		if len(fields) > 0 && fields[0].name == one.name && len(fields[0].index) == len(one.index) {
-			return nil, fmt.Errorf("msgpack: conflicting fields for %q in %s: %w", one.name, t, codec.ErrUnsupportedType)
-		}
-		visible = append(visible, one)
-		for len(fields) > 0 && fields[0].name == one.name {
-			fields = fields[1:]
-		}
+		set.fields = append(set.fields, field{f.Name, f.Index, f.Has("omitempty")})
 	}
-	return visible, nil
+	structFields.Store(t, set)
+	return set.fields, set.err
 }
 
 func empty(v reflect.Value) bool {

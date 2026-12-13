@@ -209,13 +209,16 @@ func (e *encoder) record(s *schema, v reflect.Value) error {
 	var lookup func(name string) (reflect.Value, bool)
 	switch {
 	case v.Kind() == reflect.Struct:
-		index := fieldsOf(v.Type())
+		index, err := fieldsOf(v.Type())
+		if err != nil {
+			return err
+		}
 		lookup = func(name string) (reflect.Value, bool) {
-			path, ok := index[name]
+			field, ok := index[name]
 			if !ok {
 				return reflect.Value{}, false
 			}
-			f, err := v.FieldByIndexErr(path)
+			f, err := v.FieldByIndexErr(field.Index)
 			return f, err == nil
 		}
 	case v.Kind() == reflect.Map && v.Type().Key().Kind() == reflect.String:

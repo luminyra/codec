@@ -15,6 +15,12 @@ This release requires a version of Luminyra errs with `errs.Sentinel`.
 - `codec.ErrUnsupportedType` is created with `errs.Sentinel`, so it no longer records the stack and time of package initialization.
 - TOML and YAML errors start with `toml:` and `yaml:` like those of the other formats. Avro type errors when encoding now end with `codec: unsupported type`.
 - proto: decoding errors match `codec.ErrMalformed`, which requires the next root release. The module no longer imports an internal package of the root module, so a later root release cannot break a released proto version.
+- MessagePack caches the fields of each struct type. TOML and YAML cache them too, which halves the time of decoding into structs.
+- MessagePack, TOML, YAML, Avro and Parquet share one parser for struct tags, so names, `-`, options and duplicate fields follow the same rules in each format. The rules themselves are unchanged.
+
+### Fixed
+
+- Avro rejects a struct with two fields of the same Avro name, as an `ErrUnsupportedType` error, instead of encoding the last one silently.
 
 ## [proto 0.1.0] - 2026-12-09
 

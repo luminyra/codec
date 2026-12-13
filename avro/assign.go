@@ -5,13 +5,12 @@ import (
 	"math"
 	"math/big"
 	"reflect"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/luminyra/coll"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/fields"
 )
 
 var (
@@ -20,30 +19,23 @@ var (
 	ratType      = reflect.TypeFor[big.Rat]()
 )
 
-var structFields sync.Map // reflect.Type -> map[string][]int
+// spec reads avro tags. Embedded structs are fields of their own name.
+var spec = fields.Spec{Tag: "avro"}
 
-// fieldsOf maps Avro field names to struct field indexes. The avro tag sets
-// the name, "-" skips a field, and untagged exported fields use the Go name.
-func fieldsOf(t reflect.Type) map[string][]int {
-	if cached, ok := structFields.Load(t); ok {
-		return cached.(map[string][]int)
+// fieldsOf maps Avro field names to struct fields. The avro tag sets the
+// name, "-" skips a field, and untagged exported fields use the Go name.
+// Two fields with the same name are an error, since either could be encoded.
+func fieldsOf(t reflect.Type) (map[string]*fields.Field, error) {
+	set := fields.Of(t, &spec)
+	if len(set.ByName) == len(set.List) {
+		return set.ByName, nil // no name repeats, as nothing is promoted
 	}
-	out := map[string][]int{}
-	for f := range t.Fields() {
-		if !f.IsExported() {
-			continue
+	for _, f := range set.List {
+		if set.ByName[f.Name].Ambiguous {
+			return nil, fmt.Errorf("avro: %v has more than one field named %q: %w", t, f.Name, codec.ErrUnsupportedType)
 		}
-		name, _, _ := strings.Cut(f.Tag.Get("avro"), ",")
-		if name == "-" {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		out[name] = f.Index
 	}
-	structFields.Store(t, out)
-	return out
+	return set.ByName, nil
 }
 
 // natural converts a generic value of schema s to the Go value stored in an
@@ -252,13 +244,16 @@ func assignInt(s *schema, n int64, dst reflect.Value) error {
 func assignRecord(s *schema, rec map[string]any, dst reflect.Value) error {
 	switch dst.Kind() {
 	case reflect.Struct:
-		index := fieldsOf(dst.Type())
+		index, err := fieldsOf(dst.Type())
+		if err != nil {
+			return err
+		}
 		for _, f := range s.fields {
-			path, ok := index[f.name]
+			field, ok := index[f.name]
 			if !ok {
 				continue // the Go type does not need this field
 			}
-			if err := assign(f.typ, rec[f.name], dst.FieldByIndex(path)); err != nil {
+			if err := assign(f.typ, rec[f.name], dst.FieldByIndex(field.Index)); err != nil {
 				return fmt.Errorf("%w (field %s.%s)", err, s.name, f.name)
 			}
 		}

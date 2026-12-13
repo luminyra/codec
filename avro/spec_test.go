@@ -660,3 +660,19 @@ func TestErrorClasses(t *testing.T) {
 		}
 	}
 }
+
+// Two struct fields with the same Avro name are an error in both directions
+// instead of encoding one of them silently.
+func TestDuplicateFieldNames(t *testing.T) {
+	type dup struct {
+		A int64 `avro:"id"`
+		B int64 `avro:"id"`
+	}
+	c := codecFor(t, `{"type":"record","name":"R","fields":[{"name":"id","type":"long"}]}`)
+	if _, err := c.Marshal(dup{1, 2}); !errors.Is(err, codec.ErrUnsupportedType) || !strings.Contains(err.Error(), `"id"`) {
+		t.Fatalf("Marshal = %v", err)
+	}
+	if err := c.Unmarshal([]byte{2}, new(dup)); !errors.Is(err, codec.ErrUnsupportedType) || errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("Unmarshal = %v", err)
+	}
+}

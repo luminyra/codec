@@ -5,10 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/fields"
 )
 
 // Kind is the kind of a [Node].
@@ -172,14 +173,14 @@ func (d *decoder) decode(n *Node, v reflect.Value, path string) {
 			d.fail(n, path, "want a table for %s", t)
 			return
 		}
-		fields := fieldNames(t, d.tag)
+		fields := fieldsOf(t, d.tag)
 		for _, key := range n.Keys {
-			field, ok := fields.byName[key]
+			field, ok := fields.ByName[key]
 			if !ok {
 				d.fail(n.Fields[key], path, "unknown key %q", key)
 				continue
 			}
-			d.decode(n.Fields[key], v.FieldByIndex(field.index), join(path, key))
+			d.decode(n.Fields[key], v.FieldByIndex(field.Index), join(path, key))
 		}
 	default:
 		d.fail(n, path, "%w %s", codec.ErrUnsupportedType, t)
@@ -326,57 +327,14 @@ func join(path, key string) string {
 	return path + "." + key
 }
 
-type fieldMatch struct {
-	index     []int // The field selected by Decode.
-	ambiguous bool  // Multiple fields share the shallowest depth.
-}
+// specs holds the field rules of each tag key. An untagged embedded struct
+// promotes its fields unless it reads itself from text.
+var specs sync.Map // string -> *fields.Spec
 
-type structFields struct {
-	byName  map[string]fieldMatch
-	private bool // Contains private fields, including in promoted structs.
-	ignored bool // At least one field explicitly opted out of this format.
-}
-
-// fieldNames applies the tag and embedding rules for both directions.
-// Decode resolves equal-depth matches as before. Encode needs to know that
-// a second field would be lost if it wrote only the selected one.
-func fieldNames(t reflect.Type, tag string) structFields {
-	fields := structFields{byName: make(map[string]fieldMatch)}
-	var embedded []reflect.StructField
-	for sf := range t.Fields() {
-		name, _, _ := strings.Cut(sf.Tag.Get(tag), ",")
-		switch {
-		case name == "-":
-			fields.ignored = true
-			continue
-		case sf.Anonymous && name == "" && sf.Type.Kind() == reflect.Struct && !textual(sf.Type):
-			embedded = append(embedded, sf)
-			continue
-		case !sf.IsExported():
-			fields.private = true
-			continue
-		case name == "":
-			name = sf.Name
-		}
-		_, duplicate := fields.byName[name]
-		fields.byName[name] = fieldMatch{index: sf.Index, ambiguous: duplicate}
+func fieldsOf(t reflect.Type, tag string) *fields.Set {
+	spec, ok := specs.Load(tag)
+	if !ok {
+		spec, _ = specs.LoadOrStore(tag, &fields.Spec{Tag: tag, Promote: func(t reflect.Type) bool { return !textual(t) }})
 	}
-	for _, sf := range embedded {
-		promoted := fieldNames(sf.Type, tag)
-		fields.private = fields.private || promoted.private
-		fields.ignored = fields.ignored || promoted.ignored
-		for name, field := range promoted.byName {
-			old, ok := fields.byName[name]
-			depth := len(field.index) + 1
-			switch {
-			case !ok || depth < len(old.index):
-				field.index = append(sf.Index[:len(sf.Index):len(sf.Index)], field.index...)
-				fields.byName[name] = field
-			case depth == len(old.index):
-				old.ambiguous = true
-				fields.byName[name] = old
-			}
-		}
-	}
-	return fields
+	return fields.Of(t, spec.(*fields.Spec))
 }

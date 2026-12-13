@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -143,18 +142,16 @@ func (e *encoder) mapping(v reflect.Value) (*Node, error) {
 			}
 		}
 	} else {
-		fields := fieldNames(t, e.tag)
-		if len(fields.byName) == 0 && fields.private && !fields.ignored {
+		fields := fieldsOf(t, e.tag)
+		if len(fields.ByName) == 0 && fields.Private && !fields.Ignored {
 			return nil, fmt.Errorf("%s has no exported fields: %w", t, codec.ErrUnsupportedType)
 		}
-		for name, field := range fields.byName {
-			if field.ambiguous {
+		for name, field := range fields.ByName {
+			if field.Ambiguous {
 				return nil, fmt.Errorf("%s has conflicting fields for %q: %w", t, name, codec.ErrUnsupportedType)
 			}
-			index := field.index
-			fv := v.FieldByIndex(index)
-			_, opts, _ := strings.Cut(t.FieldByIndex(index).Tag.Get(e.tag), ",")
-			if slices.Contains(strings.Split(opts, ","), "omitempty") && empty(fv) {
+			fv := v.FieldByIndex(field.Index)
+			if field.Has("omitempty") && empty(fv) {
 				continue
 			}
 			if err := e.field(n, name, fv); err != nil {
