@@ -634,3 +634,29 @@ func TestStructFieldNames(t *testing.T) {
 		t.Fatalf("got %+v, %v", u, err)
 	}
 }
+
+// Decoding errors match codec.ErrMalformed and type errors
+// codec.ErrUnsupportedType, never both.
+func TestErrorClasses(t *testing.T) {
+	c := codecFor(t, `{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}`)
+	for _, wire := range [][]byte{nil, {0x80}, {2, 0}} {
+		if err := c.Unmarshal(wire, new(map[string]any)); !errors.Is(err, codec.ErrMalformed) || errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("%x: %v", wire, err)
+		}
+	}
+	if err := c.Unmarshal([]byte{2}, new(string)); !errors.Is(err, codec.ErrMalformed) {
+		t.Errorf("mismatched destination: %v", err)
+	}
+	framed := mustCodec(t, avro.Config{Schema: `"int"`, SchemaID: 9})
+	if err := framed.Unmarshal([]byte{0, 0, 0, 0, 8, 2}, new(int)); !errors.Is(err, codec.ErrMalformed) {
+		t.Errorf("wrong schema ID: %v", err)
+	}
+	if err := framed.Unmarshal([]byte{1}, 0); !errors.Is(err, codec.ErrUnsupportedType) || errors.Is(err, codec.ErrMalformed) {
+		t.Errorf("non-pointer: %v", err)
+	}
+	for _, v := range []any{make(chan int), map[string]any{"a": "x"}, nil} {
+		if _, err := c.Marshal(v); !errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("Marshal(%#v) = %v", v, err)
+		}
+	}
+}

@@ -19,8 +19,8 @@ func TestRejectMalformedData(t *testing.T) {
 		{0xdf, 0xff, 0xff, 0xff, 0xff}, {0x91, 0xc1}, {0x81, 0xc1, 0}, {0x81, 0, 0xc1},
 		{0xdd, 0xff, 0xff, 0xff, 0xff}, {0x90, 0x91}, append(bytes.Repeat([]byte{0x91}, maxDepth+1), 0),
 	} {
-		if err := Unmarshal(data, new(any)); err == nil {
-			t.Fatalf("accepted invalid data %x", data)
+		if err := Unmarshal(data, new(any)); !errors.Is(err, codec.ErrMalformed) || errors.Is(err, codec.ErrUnsupportedType) {
+			t.Fatalf("invalid data %x: %v", data, err)
 		}
 	}
 }
@@ -45,8 +45,13 @@ func TestRejectInvalidDestination(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := Unmarshal(data, tc.dst); err == nil {
-			t.Fatalf("stored %s in %T", tc.wire, tc.dst)
+		if err := Unmarshal(data, tc.dst); !errors.Is(err, codec.ErrMalformed) {
+			t.Fatalf("stored %s in %T: %v", tc.wire, tc.dst, err)
+		}
+	}
+	for _, dst := range []any{new(chan int), new(struct{ F func() }), new(conflict)} {
+		if err := Unmarshal([]byte{0x81, 0xa1, 'F', 1}, dst); !errors.Is(err, codec.ErrUnsupportedType) || errors.Is(err, codec.ErrMalformed) {
+			t.Errorf("%T: %v", dst, err)
 		}
 	}
 }

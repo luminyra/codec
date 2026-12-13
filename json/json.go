@@ -11,8 +11,11 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
+	"reflect"
 	"time"
 
+	"github.com/luminyra/codec"
 	"github.com/luminyra/codec/internal/format"
 )
 
@@ -21,7 +24,7 @@ var Codec = format.New("application/json", Marshal, Unmarshal)
 
 // Lenient reads and writes JSON data with string durations and ignores unknown fields.
 var Lenient = format.New("application/json", Marshal, func(data []byte, v any) error {
-	return json.Unmarshal(data, v, options, json.RejectUnknownMembers(false))
+	return unmarshal(data, v, options, json.RejectUnknownMembers(false))
 })
 
 // Marshal encodes v as compact JSON. A [time.Duration] is encoded using
@@ -31,8 +34,12 @@ var Lenient = format.New("application/json", Marshal, func(data []byte, v any) e
 // encoding/json/v2 rules, including json tags, custom marshalers and nil
 // handling. Multiple promoted fields at the same depth can be omitted when
 // they share a JSON name. Give them distinct names to encode both values.
+//
+// A Go type that JSON cannot represent, such as a channel, returns an error
+// matching [codec.ErrUnsupportedType].
 func Marshal(v any) ([]byte, error) {
-	return json.Marshal(v, options)
+	data, err := json.Marshal(v, options)
+	return data, unsupported(err)
 }
 
 // Unmarshal decodes the JSON document data into the value v points to.
@@ -47,8 +54,28 @@ func Marshal(v any) ([]byte, error) {
 // A number decoded into a nil any becomes a float64 and can lose precision.
 // Use an int64 or uint64 field for exact integers in its range, or a
 // [jsontext.Value] to preserve the JSON number's original digits.
+//
+// A target that is not a non-nil pointer, or holds a type JSON cannot
+// represent, returns an error matching [codec.ErrUnsupportedType]. Other
+// errors match [codec.ErrMalformed].
 func Unmarshal(data []byte, v any) error {
-	return json.Unmarshal(data, v, options)
+	return unmarshal(data, v, options)
+}
+
+func unmarshal(data []byte, v any, opts ...json.Options) error {
+	if rv := reflect.ValueOf(v); rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return fmt.Errorf("json: decoding requires a non-nil pointer, got %T: %w", v, codec.ErrUnsupportedType)
+	}
+	return format.Malformed(unsupported(json.Unmarshal(data, v, opts...)))
+}
+
+// unsupported marks errors about a Go type that JSON cannot represent, which
+// encoding/json/v2 reports without a JSON kind or an underlying error.
+func unsupported(err error) error {
+	if se, ok := errors.AsType[*json.SemanticError](err); ok && se.JSONKind == 0 && se.Err == nil {
+		return fmt.Errorf("%w: %w", err, codec.ErrUnsupportedType)
+	}
+	return err
 }
 
 var options = json.JoinOptions(

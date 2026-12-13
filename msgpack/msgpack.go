@@ -218,7 +218,7 @@ func fieldsOf(t reflect.Type) ([]field, error) {
 		one := fields[0]
 		fields = fields[1:]
 		if len(fields) > 0 && fields[0].name == one.name && len(fields[0].index) == len(one.index) {
-			return nil, fmt.Errorf("msgpack: conflicting fields for %q in %s", one.name, t)
+			return nil, fmt.Errorf("msgpack: conflicting fields for %q in %s: %w", one.name, t, codec.ErrUnsupportedType)
 		}
 		visible = append(visible, one)
 		for len(fields) > 0 && fields[0].name == one.name {

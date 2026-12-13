@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/luminyra/codec"
 )
 
 // Encode builds a document using the field names accepted by Decode.
@@ -118,7 +120,7 @@ func (e *encoder) node(v reflect.Value) (*Node, error) {
 		case reflect.Map, reflect.Struct:
 			return e.mapping(v)
 		default:
-			return nil, fmt.Errorf("unsupported type %s", t)
+			return nil, fmt.Errorf("%w %s", codec.ErrUnsupportedType, t)
 		}
 	}
 	s, quoted := value.(string)
@@ -133,7 +135,7 @@ func (e *encoder) mapping(v reflect.Value) (*Node, error) {
 	t := v.Type()
 	if v.Kind() == reflect.Map {
 		if t.Key().Kind() != reflect.String {
-			return nil, fmt.Errorf("map keys must be strings, got %s", t.Key())
+			return nil, fmt.Errorf("map keys must be strings, got %s: %w", t.Key(), codec.ErrUnsupportedType)
 		}
 		for it := v.MapRange(); it.Next(); {
 			if err := e.field(n, it.Key().String(), it.Value()); err != nil {
@@ -143,11 +145,11 @@ func (e *encoder) mapping(v reflect.Value) (*Node, error) {
 	} else {
 		fields := fieldNames(t, e.tag)
 		if len(fields.byName) == 0 && fields.private && !fields.ignored {
-			return nil, fmt.Errorf("%s has no exported fields", t)
+			return nil, fmt.Errorf("%s has no exported fields: %w", t, codec.ErrUnsupportedType)
 		}
 		for name, field := range fields.byName {
 			if field.ambiguous {
-				return nil, fmt.Errorf("%s has conflicting fields for %q", t, name)
+				return nil, fmt.Errorf("%s has conflicting fields for %q: %w", t, name, codec.ErrUnsupportedType)
 			}
 			index := field.index
 			fv := v.FieldByIndex(index)

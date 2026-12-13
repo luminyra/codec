@@ -25,7 +25,7 @@ import (
 func Marshal(v any) ([]byte, error) {
 	root, err := tree.Encode(v, "toml")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("toml: %w", err)
 	}
 	if root.Kind != tree.Map {
 		return nil, errors.New("toml: document root must be a table")

@@ -20,9 +20,20 @@ type Codec interface {
 	Unmarshal(data []byte, v any) error
 }
 
-// ErrUnsupportedType indicates that a value is unsuitable for a format.
-// Its machine-readable code is CODEC_UNSUPPORTED_TYPE.
-var ErrUnsupportedType = errs.New("codec: unsupported type", errs.Code.Attr("CODEC_UNSUPPORTED_TYPE"))
+// ErrUnsupportedType indicates that a Go type is unsuitable for a format,
+// whatever the data: for example a channel, or a decoding target that is not
+// a non-nil pointer. It reports a programming error. Its machine-readable code
+// is CODEC_UNSUPPORTED_TYPE.
+var ErrUnsupportedType = errs.Sentinel("codec: unsupported type", errs.Code.Attr("CODEC_UNSUPPORTED_TYPE"))
+
+// ErrMalformed indicates that the input of Unmarshal is at fault: it is not
+// valid in the format, is truncated, exceeds a decoding limit of the format,
+// or holds a value that does not fit the target, such as a string for an
+// integer field or a field the target rejects. Every decoding error of the
+// formats in this module matches either ErrMalformed or ErrUnsupportedType
+// with [errors.Is], except a failure of the io.ReaderAt behind a Parquet
+// reader. Its machine-readable code is CODEC_MALFORMED.
+var ErrMalformed = errs.Sentinel("codec: malformed input", errs.Code.Attr("CODEC_MALFORMED"))
 
 // Registry indexes codecs by media type. A registry is immutable after construction.
 type Registry struct {

@@ -7,7 +7,10 @@ import (
 	"time"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/avro"
 	"github.com/luminyra/codec/json"
+	"github.com/luminyra/codec/msgpack"
+	"github.com/luminyra/codec/parquet"
 	"github.com/luminyra/codec/toml"
 	"github.com/luminyra/codec/yaml"
 	"github.com/luminyra/errs"
@@ -81,5 +84,52 @@ func TestFormatCodecs(t *testing.T) {
 	strict, err := json.Marshal(got)
 	if err != nil || !bytes.Equal(encoded, strict) {
 		t.Fatalf("strict encoding = %s, %v", strict, err)
+	}
+}
+
+// Every format reports a Go type it cannot hold, or a decoding target that is
+// not a non-nil pointer, with ErrUnsupportedType, and input it cannot decode
+// with ErrMalformed, so callers can tell programming errors from bad data.
+func TestErrorClasses(t *testing.T) {
+	type order struct{ ID int }
+	recordSchema, err := avro.New(avro.Config{Schema: `{"type":"record","name":"order","fields":[{"name":"ID","type":"long"}]}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []codec.Codec{json.Codec, json.Lenient, toml.Codec, yaml.Codec, msgpack.Codec, recordSchema, parquet.Codec} {
+		name := c.ContentType()
+		good := any(order{1})
+		if c == parquet.Codec {
+			good = []order{{1}}
+		}
+		data, err := c.Marshal(good)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := c.Marshal(struct{ ID chan int }{}); !errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("%s: Marshal of a channel = %v", name, err)
+		}
+		var channel any = &struct{ ID chan int }{}
+		if c == parquet.Codec {
+			channel = &[]struct{ ID chan int }{}
+		}
+		for _, target := range []any{nil, order{}, (*order)(nil), channel} {
+			if err := c.Unmarshal(data, target); !errors.Is(err, codec.ErrUnsupportedType) || errors.Is(err, codec.ErrMalformed) {
+				t.Errorf("%s: Unmarshal into %#v = %v", name, target, err)
+			}
+		}
+		for _, bad := range [][]byte{data[:len(data)/2], append(bytes.Clone(data), 0xc1, '"')} {
+			var target any = new(order)
+			if c == parquet.Codec {
+				target = new([]order)
+			}
+			err := c.Unmarshal(bad, target)
+			if !errors.Is(err, codec.ErrMalformed) || errors.Is(err, codec.ErrUnsupportedType) {
+				t.Errorf("%s: Unmarshal(%q) = %v", name, bad, err)
+			}
+			if code, _ := errs.Code.From(err); code != "CODEC_MALFORMED" {
+				t.Errorf("%s: code %q", name, code)
+			}
+		}
 	}
 }

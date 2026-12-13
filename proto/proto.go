@@ -12,9 +12,12 @@ import (
 )
 
 // Codec uses the Protobuf binary wire format and preserves unknown fields.
+// Decoding errors match [codec.ErrMalformed], except for a target that is not
+// a non-nil message, which matches [codec.ErrUnsupportedType].
 var Codec codec.Codec = messageFormat("application/x-protobuf", proto.Marshal, proto.Unmarshal)
 
 // JSON uses the Protobuf JSON mapping and ignores unknown fields when decoding.
+// Its errors match the same sentinels as those of Codec.
 var JSON codec.Codec = messageFormat("application/x-protobuf+json", protojson.Marshal, protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal)
 
 func messageFormat(contentType string, encode func(proto.Message) ([]byte, error), decode func([]byte, proto.Message) error) codec.Codec {
@@ -29,7 +32,10 @@ func messageFormat(contentType string, encode func(proto.Message) ([]byte, error
 		if err != nil {
 			return err
 		}
-		return decode(data, m)
+		if err := decode(data, m); err != nil {
+			return &malformed{err}
+		}
+		return nil
 	})
 }
 
@@ -40,3 +46,9 @@ func message(v any) (proto.Message, error) {
 	}
 	return m, nil
 }
+
+// malformed marks a decoding error as invalid input, keeping its message.
+type malformed struct{ err error }
+
+func (m *malformed) Error() string   { return m.err.Error() }
+func (m *malformed) Unwrap() []error { return []error{m.err, codec.ErrMalformed} }

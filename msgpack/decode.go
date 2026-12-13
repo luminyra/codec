@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/format"
 )
 
 // Unmarshal reads one complete MessagePack value into a non-nil pointer.
@@ -19,6 +20,10 @@ import (
 // []byte, time.Time, []any, map[string]any, or an anonymous extension value
 // of the form struct{ Type int8; Data []byte }. Maps with non-string or
 // repeated keys retain all entries in an opaque value that Marshal accepts.
+//
+// A target that is not a non-nil pointer, or a field type that MessagePack
+// cannot hold, returns an error matching [codec.ErrUnsupportedType]. Other
+// errors match [codec.ErrMalformed].
 func Unmarshal(data []byte, v any) error {
 	dst := reflect.ValueOf(v)
 	if dst.Kind() != reflect.Pointer || dst.IsNil() {
@@ -27,12 +32,12 @@ func Unmarshal(data []byte, v any) error {
 	in := input(data)
 	x, err := in.value(0)
 	if err != nil {
-		return fmt.Errorf("msgpack: byte %d: %w", len(data)-len(in), err)
+		return format.Malformed(fmt.Errorf("msgpack: byte %d: %w", len(data)-len(in), err))
 	}
 	if len(in) != 0 {
-		return errors.New("msgpack: trailing data")
+		return format.Malformed(errors.New("msgpack: trailing data"))
 	}
-	return assign(dst.Elem(), x, 0)
+	return format.Malformed(assign(dst.Elem(), x, 0))
 }
 
 func assign(dst reflect.Value, x any, depth int) error {
@@ -130,6 +135,10 @@ func assign(dst reflect.Value, x any, depth int) error {
 		case reflect.Map:
 			return assignMap(dst, n, depth)
 		}
+	}
+	switch dst.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Complex64, reflect.Complex128, reflect.UnsafePointer:
+		return fmt.Errorf("msgpack: cannot store %T in %s: %w", x, dst.Type(), codec.ErrUnsupportedType)
 	}
 	return fmt.Errorf("msgpack: cannot store %T in %s", x, dst.Type())
 }

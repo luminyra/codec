@@ -3,6 +3,7 @@ package proto_test
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/luminyra/codec"
@@ -69,7 +70,7 @@ func TestRegistryAndErrors(t *testing.T) {
 				t.Errorf("%s Unmarshal(%T) = %v", mediaType, unsupported, err)
 			}
 		}
-		if err := c.Unmarshal([]byte{0xff}, new(descriptorpb.FileDescriptorProto)); err == nil || errors.Is(err, codec.ErrUnsupportedType) {
+		if err := c.Unmarshal([]byte{0xff}, new(descriptorpb.FileDescriptorProto)); !errors.Is(err, codec.ErrMalformed) || errors.Is(err, codec.ErrUnsupportedType) || !strings.HasPrefix(err.Error(), "proto") {
 			t.Errorf("%s malformed wire error = %v", mediaType, err)
 		}
 	}

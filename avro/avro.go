@@ -7,7 +7,9 @@
 // big.Rat (decimal). Decoding into an interface yields map[string]any for
 // records and maps, []any for arrays, int for int and int64 for long.
 //
-// Decoding accepts up to 10,000 entries in each Avro map.
+// Decoding accepts up to 10,000 entries in each Avro map. Decoding errors
+// match [codec.ErrMalformed], and a Go type that the schema cannot hold
+// matches [codec.ErrUnsupportedType].
 package avro
 
 import (
@@ -19,6 +21,7 @@ import (
 	"reflect"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/format"
 )
 
 // Config specifies the writer schema, optional reader schema, and wire format.
@@ -79,6 +82,14 @@ func (c *avroCodec) Marshal(v any) ([]byte, error) {
 }
 
 func (c *avroCodec) Unmarshal(data []byte, v any) error {
+	dst := reflect.ValueOf(v)
+	if dst.Kind() != reflect.Pointer || dst.IsNil() {
+		return fmt.Errorf("avro: decoding requires a non-nil pointer, got %T: %w", v, codec.ErrUnsupportedType)
+	}
+	return format.Malformed(c.unmarshal(data, dst))
+}
+
+func (c *avroCodec) unmarshal(data []byte, dst reflect.Value) error {
 	if c.id != 0 {
 		if len(data) < 5 {
 			return fmt.Errorf("avro: Confluent header: %w", io.ErrUnexpectedEOF)
@@ -90,10 +101,6 @@ func (c *avroCodec) Unmarshal(data []byte, v any) error {
 			return fmt.Errorf("avro: received writer schema ID %d, expected %d", id, c.id)
 		}
 		data = data[5:]
-	}
-	dst := reflect.ValueOf(v)
-	if dst.Kind() != reflect.Pointer || dst.IsNil() {
-		return fmt.Errorf("avro: decoding requires a non-nil pointer, got %T: %w", v, codec.ErrUnsupportedType)
 	}
 	d := decoder{data: data}
 	generic, err := d.read(c.writer, c.reader)

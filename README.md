@@ -77,6 +77,7 @@ For large exports, create a writer with `parquet.NewWriter[T]`, pass successive 
 ## Encoding behavior
 
 - The three configuration packages encode a `time.Duration` as a string such as `"30s"`. Pass a pointer to the original Go type to recover typed values when reading.
+- Every format returns an error matching `codec.ErrUnsupportedType` for a Go type it cannot hold, such as a channel, and for an `Unmarshal` target that is not a non-nil pointer. Other decoding errors match `codec.ErrMalformed`: invalid or truncated input, a value that does not fit its field, or input beyond a decoding limit. Both carry machine-readable codes for `errs.Code`: `CODEC_UNSUPPORTED_TYPE` and `CODEC_MALFORMED`. Only a failure of the `io.ReaderAt` behind a Parquet reader matches neither.
 - TOML and YAML sort mapping keys. They use the same field names and tags in both directions. Use `-` to skip a field or `,omitempty` to omit an empty field. When multiple fields map to the same key, the shallowest field takes precedence. A tie at that depth returns a marshal error.
 - TOML and YAML write `[]byte` as UTF-8 text. A value implementing `encoding.TextMarshaler` can provide its own text, and `encoding.TextUnmarshaler` reads it back. TOML writes a `time.Time` as an offset date-time.
 - TOML requires a table at the root and has no null value. Use `omitempty` on an optional pointer field to leave it out. Integers outside the signed 64-bit range return an error.

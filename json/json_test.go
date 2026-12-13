@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luminyra/codec"
 )
 
 func TestMarshalRoundTrip(t *testing.T) {
@@ -141,7 +143,31 @@ func TestUnmarshalErrors(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("error = %v, want it to contain %q", err, tt.want)
 			}
+			if !errors.Is(err, codec.ErrMalformed) || errors.Is(err, codec.ErrUnsupportedType) {
+				t.Errorf("error %v is not only malformed", err)
+			}
 		})
+	}
+}
+
+// Go types that JSON cannot hold, and targets that are not non-nil pointers,
+// report codec.ErrUnsupportedType from both codecs.
+func TestUnsupportedTypes(t *testing.T) {
+	var n int
+	for _, unmarshal := range []func([]byte, any) error{Unmarshal, Lenient.Unmarshal} {
+		for _, target := range []any{nil, n, (*int)(nil), new(chan int), &struct{ F func() }{}} {
+			if err := unmarshal([]byte(`{"F":1}`), target); !errors.Is(err, codec.ErrUnsupportedType) || errors.Is(err, codec.ErrMalformed) {
+				t.Errorf("Unmarshal into %T = %v", target, err)
+			}
+		}
+	}
+	for _, v := range []any{make(chan int), struct{ F func() }{}, complex(1, 2)} {
+		if _, err := Marshal(v); !errors.Is(err, codec.ErrUnsupportedType) {
+			t.Errorf("Marshal(%T) = %v", v, err)
+		}
+	}
+	if _, err := Marshal(math.NaN()); err == nil || errors.Is(err, codec.ErrUnsupportedType) {
+		t.Errorf("Marshal(NaN) = %v", err)
 	}
 }
 

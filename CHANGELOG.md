@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+This release requires a version of Luminyra errs with `errs.Sentinel`.
+
+### Added
+
+- Added `codec.ErrMalformed`, with the machine-readable code `CODEC_MALFORMED`. Every decoding error of the formats in this repository now matches either `ErrMalformed` (invalid or truncated input, a value that does not fit its field, input beyond a decoding limit) or `ErrUnsupportedType` (a Go type the format cannot hold, or a target that is not a non-nil pointer), so a consumer can tell bad data from programming errors with `errors.Is`. Only failures of the `io.ReaderAt` behind a Parquet reader match neither.
+
+### Changed
+
+- `codec.ErrUnsupportedType` is created with `errs.Sentinel`, so it no longer records the stack and time of package initialization.
+- TOML and YAML errors start with `toml:` and `yaml:` like those of the other formats. Avro type errors when encoding now end with `codec: unsupported type`.
+
 ## [proto 0.1.0] - 2026-12-09
 
 Released as `proto/v0.1.0`.

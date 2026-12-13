@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/luminyra/codec"
 )
 
 // Kind is the kind of a [Node].
@@ -71,7 +73,7 @@ type Time struct {
 func Decode(root *Node, v any, tag string, plain func(string) (any, error)) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return fmt.Errorf("cannot decode into %T: need a non-nil pointer", v)
+		return fmt.Errorf("cannot decode into %T: need a non-nil pointer: %w", v, codec.ErrUnsupportedType)
 	}
 	d := &decoder{tag: tag, plain: plain}
 	d.decode(root, rv.Elem(), "")
@@ -85,11 +87,11 @@ type decoder struct {
 }
 
 func (d *decoder) fail(n *Node, path, format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
+	err := fmt.Errorf(format, args...)
 	if path != "" {
-		msg = path + ": " + msg
+		err = fmt.Errorf("%s: %w", path, err)
 	}
-	d.errs = append(d.errs, fmt.Errorf("line %d: %s", n.Line, msg))
+	d.errs = append(d.errs, fmt.Errorf("line %d: %w", n.Line, err))
 }
 
 func (d *decoder) decode(n *Node, v reflect.Value, path string) {
@@ -180,7 +182,7 @@ func (d *decoder) decode(n *Node, v reflect.Value, path string) {
 			d.decode(n.Fields[key], v.FieldByIndex(field.index), join(path, key))
 		}
 	default:
-		d.fail(n, path, "unsupported type %s", t)
+		d.fail(n, path, "%w %s", codec.ErrUnsupportedType, t)
 	}
 }
 

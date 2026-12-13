@@ -99,17 +99,23 @@ func newRowReader(r io.ReaderAt, size int64, rowType reflect.Type) (*rowReader, 
 	return rr, nil
 }
 
+// readError is a failure of the io.ReaderAt, which says nothing about the file.
+type readError struct{ err error }
+
+func (e *readError) Error() string { return "parquet: read file: " + e.err.Error() }
+func (e *readError) Unwrap() error { return e.err }
+
 func readFooter(r io.ReaderAt, size int64) (tstruct, error) {
 	if size < 12 {
 		return nil, errors.New("parquet: file is too small")
 	}
 	var tail [8]byte
 	if _, err := r.ReadAt(tail[:], size-8); err != nil {
-		return nil, fmt.Errorf("parquet: read footer: %w", err)
+		return nil, &readError{err}
 	}
 	var head [4]byte
 	if _, err := r.ReadAt(head[:], 0); err != nil {
-		return nil, fmt.Errorf("parquet: read header: %w", err)
+		return nil, &readError{err}
 	}
 	if !bytes.Equal(tail[4:], magic) || !bytes.Equal(head[:], magic) {
 		return nil, errors.New("parquet: not a Parquet file (missing PAR1 magic)")
@@ -120,7 +126,7 @@ func readFooter(r io.ReaderAt, size int64) (tstruct, error) {
 	}
 	buf := make([]byte, n)
 	if _, err := r.ReadAt(buf, size-8-n); err != nil {
-		return nil, fmt.Errorf("parquet: read footer: %w", err)
+		return nil, &readError{err}
 	}
 	tr := thriftReader{data: buf}
 	return tr.readStruct()
@@ -295,7 +301,7 @@ func (rr *rowReader) readChunk(meta tstruct, l *leaf, rows int) (chunk, error) {
 	}
 	data := make([]byte, size)
 	if _, err := rr.r.ReadAt(data, start); err != nil {
-		return chunk{}, err
+		return chunk{}, &readError{err}
 	}
 	compression := int(meta.i32(4))
 	var c chunk

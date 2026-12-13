@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/luminyra/coll"
+
+	"github.com/luminyra/codec"
 )
 
 var (
@@ -196,6 +198,10 @@ func assign(s *schema, v any, dst reflect.Value) error {
 }
 
 func mismatch(s *schema, dst reflect.Value) error {
+	switch dst.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Complex64, reflect.Complex128, reflect.UnsafePointer:
+		return fmt.Errorf("avro: cannot decode %s into %v: %w", s.display(), dst.Type(), codec.ErrUnsupportedType)
+	}
 	return fmt.Errorf("avro: cannot decode %s into %v", s.display(), dst.Type())
 }
 

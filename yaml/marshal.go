@@ -21,14 +21,13 @@ import (
 // one line. Marshal uses a shorter spelling when double quotes do not fit.
 func Marshal(v any) ([]byte, error) {
 	root, err := tree.Encode(v, "yaml")
-	if err != nil {
-		return nil, err
+	if err == nil {
+		var out bytes.Buffer
+		if err = writeNode(&out, root, "", false); err == nil {
+			return out.Bytes(), nil
+		}
 	}
-	var out bytes.Buffer
-	if err := writeNode(&out, root, "", false); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
+	return nil, fmt.Errorf("yaml: %w", err)
 }
 
 // A nested block collection starts on the line after its key or dash.

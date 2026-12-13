@@ -390,7 +390,7 @@ addr = [1]
 	var cfg config
 	err := Unmarshal([]byte(doc), &cfg)
 	want := []string{
-		`line 2: unknown key "nmae"`,
+		`toml: line 2: unknown key "nmae"`,
 		`line 3: workers: cannot use the string "8" as int`,
 		`line 4: rate: value 1e+40 out of range for float32`,
 		`line 5: debug: cannot use the integer 1 as bool`,

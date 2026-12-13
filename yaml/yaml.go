@@ -38,6 +38,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/luminyra/codec/internal/format"
 	"github.com/luminyra/codec/internal/tree"
 )
 
@@ -63,10 +64,13 @@ import (
 // or every value that does not fit, each with its line and key.
 func Unmarshal(data []byte, v any) error {
 	root, err := parse(data)
-	if err != nil {
-		return err
+	if err == nil {
+		err = tree.Decode(root, v, "yaml", resolve)
 	}
-	return tree.Decode(root, v, "yaml", resolve)
+	if err != nil {
+		return format.Malformed(fmt.Errorf("yaml: %w", err))
+	}
+	return nil
 }
 
 // line is one physical line of the document.

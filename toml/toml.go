@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/luminyra/codec/internal/format"
 	"github.com/luminyra/codec/internal/tree"
 )
 
@@ -43,10 +44,13 @@ import (
 // every value that does not fit, each with its line and key.
 func Unmarshal(data []byte, v any) error {
 	root, err := parse(data)
-	if err != nil {
-		return err
+	if err == nil {
+		err = tree.Decode(root, v, "toml", nil)
 	}
-	return tree.Decode(root, v, "toml", nil)
+	if err != nil {
+		return format.Malformed(fmt.Errorf("toml: %w", err))
+	}
+	return nil
 }
 
 // def records how a table or array came to be, which decides whether the

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/luminyra/codec"
 )
 
 type encoder struct{ buf []byte }
@@ -40,9 +42,9 @@ func indirect(v reflect.Value) reflect.Value {
 
 func unsupported(s *schema, v reflect.Value) error {
 	if !v.IsValid() {
-		return fmt.Errorf("avro: cannot encode nil as %s", s.display())
+		return fmt.Errorf("avro: cannot encode nil as %s: %w", s.display(), codec.ErrUnsupportedType)
 	}
-	return fmt.Errorf("avro: cannot encode %v as %s", v.Type(), s.display())
+	return fmt.Errorf("avro: cannot encode %v as %s: %w", v.Type(), s.display(), codec.ErrUnsupportedType)
 }
 
 // encode appends the binary encoding of v with schema s.

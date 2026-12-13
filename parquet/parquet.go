@@ -12,15 +12,18 @@
 // RLE, delta and byte-stream-split encodings, legacy INT96 timestamps, and
 // Snappy, Gzip or uncompressed pages. Nested and repeated columns, and other
 // compression codecs, return an error when a row type asks for them.
+// Malformed files return an error matching [codec.ErrMalformed].
 package parquet
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
 
 	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/format"
 )
 
 // Codec reads and writes complete Parquet files. Marshal accepts a slice of
@@ -50,7 +53,11 @@ func (fileCodec) Marshal(v any) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-func (fileCodec) Unmarshal(data []byte, v any) error {
+func (c fileCodec) Unmarshal(data []byte, v any) error {
+	return classify(c.unmarshal(data, v))
+}
+
+func (fileCodec) unmarshal(data []byte, v any) error {
 	dest := reflect.ValueOf(v)
 	if dest.Kind() != reflect.Pointer || dest.IsNil() || dest.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("parquet: expected a pointer to a slice, got %T: %w", v, codec.ErrUnsupportedType)
@@ -125,6 +132,15 @@ func (w *Writer[T]) Close() error {
 	return w.rows.close()
 }
 
+// classify marks errors about the file as malformed input. Failures of the
+// io.ReaderAt and io.EOF keep their meaning.
+func classify(err error) error {
+	if _, ok := errors.AsType[*readError](err); ok || err == io.EOF {
+		return err
+	}
+	return format.Malformed(err)
+}
+
 // Reader reads successive batches of rows from a Parquet file.
 type Reader[T any] struct{ rows *rowReader }
 
@@ -134,14 +150,17 @@ type Reader[T any] struct{ rows *rowReader }
 func NewReader[T any](r io.ReaderAt, size int64) (*Reader[T], error) {
 	rows, err := newRowReader(r, size, reflect.TypeFor[T]())
 	if err != nil {
-		return nil, err
+		return nil, classify(err)
 	}
 	return &Reader[T]{rows}, nil
 }
 
 // Read fills rows and returns the count read. It may return rows and io.EOF together.
 // It holds one row group of the selected columns in memory.
-func (r *Reader[T]) Read(rows []T) (int, error) { return r.rows.read(reflect.ValueOf(rows)) }
+func (r *Reader[T]) Read(rows []T) (int, error) {
+	n, err := r.rows.read(reflect.ValueOf(rows))
+	return n, classify(err)
+}
 
 // Close releases the reader's resources. The caller owns the underlying file.
 func (r *Reader[T]) Close() error {
