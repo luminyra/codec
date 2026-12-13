@@ -133,3 +133,38 @@ func TestErrorClasses(t *testing.T) {
 		}
 	}
 }
+
+func TestNewAndDecode(t *testing.T) {
+	type order struct {
+		ID int `json:"id"`
+	}
+	c := codec.New("application/x-test", json.Marshal, json.Unmarshal)
+	if c.ContentType() != "application/x-test" {
+		t.Fatal(c.ContentType())
+	}
+	data, err := c.Marshal(order{ID: 7})
+	if err != nil || string(data) != `{"id":7}` {
+		t.Fatalf("%s %v", data, err)
+	}
+	v, err := codec.Decode[order](c, data)
+	if err != nil || v.ID != 7 {
+		t.Fatalf("%+v %v", v, err)
+	}
+	p, err := codec.Decode[*order](c, data)
+	if err != nil || p == nil || p.ID != 7 {
+		t.Fatalf("%+v %v", p, err)
+	}
+	m, err := codec.Decode[map[string]int](c, data)
+	if err != nil || m["id"] != 7 {
+		t.Fatalf("%v %v", m, err)
+	}
+	if p, err := codec.Decode[*order](c, []byte(`{"id":"x"}`)); p != nil || !errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if v, err := codec.Decode[order](c, []byte(`{"id":"x"}`)); v.ID != 0 || !errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("%+v %v", v, err)
+	}
+	if _, err := codec.Decode[order](nil, data); err == nil {
+		t.Fatal("decoded with a nil codec")
+	}
+}

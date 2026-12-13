@@ -22,6 +22,8 @@ Protobuf is a separate Go module because it builds on `google.golang.org/protobu
 
 Use `codec.NewRegistry(json.Lenient, msgpack.Codec)` to select a decoder from a Content-Type header. The first codec is the default. Lookup ignores case and media type parameters. Register one JSON variant per registry because both use `application/json`. Strict `json.Codec` catches unknown configuration fields. `json.Lenient` accepts additional fields when an event producer updates its schema.
 
+`codec.Decode[T](c, data)` decodes into a new `T` and returns it. For a pointer type such as `*Order` it allocates the order first. `codec.New(contentType, marshal, unmarshal)` adapts a pair of functions to `codec.Codec`, for a format this module does not provide.
+
 ## Read and write a configuration
 
 ```go

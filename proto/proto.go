@@ -6,7 +6,6 @@ import (
 	"reflect"
 
 	"github.com/luminyra/codec"
-	"github.com/luminyra/codec/internal/format"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -14,29 +13,33 @@ import (
 // Codec uses the Protobuf binary wire format and preserves unknown fields.
 // Decoding errors match [codec.ErrMalformed], except for a target that is not
 // a non-nil message, which matches [codec.ErrUnsupportedType].
-var Codec codec.Codec = messageFormat("application/x-protobuf", proto.Marshal, proto.Unmarshal)
+var Codec = adapt("application/x-protobuf", proto.Marshal, proto.Unmarshal)
 
 // JSON uses the Protobuf JSON mapping and ignores unknown fields when decoding.
 // Its errors match the same sentinels as those of Codec.
-var JSON codec.Codec = messageFormat("application/x-protobuf+json", protojson.Marshal, protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal)
+var JSON = adapt("application/x-protobuf+json", protojson.Marshal, protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal)
 
-func messageFormat(contentType string, encode func(proto.Message) ([]byte, error), decode func([]byte, proto.Message) error) codec.Codec {
-	return format.New(contentType, func(v any) ([]byte, error) {
-		m, err := message(v)
-		if err != nil {
-			return nil, err
-		}
-		return encode(m)
-	}, func(data []byte, v any) error {
-		m, err := message(v)
-		if err != nil {
-			return err
-		}
-		if err := decode(data, m); err != nil {
-			return &malformed{err}
-		}
-		return nil
-	})
+// adapt wraps Protobuf functions as a codec.Codec that checks its argument is
+// a message and classifies decoding errors.
+func adapt(contentType string, encode func(proto.Message) ([]byte, error), decode func([]byte, proto.Message) error) codec.Codec {
+	return codec.New(contentType,
+		func(v any) ([]byte, error) {
+			m, err := message(v)
+			if err != nil {
+				return nil, err
+			}
+			return encode(m)
+		},
+		func(data []byte, v any) error {
+			m, err := message(v)
+			if err != nil {
+				return err
+			}
+			if err := decode(data, m); err != nil {
+				return &malformed{err}
+			}
+			return nil
+		})
 }
 
 func message(v any) (proto.Message, error) {

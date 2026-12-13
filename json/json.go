@@ -20,10 +20,10 @@ import (
 )
 
 // Codec reads and writes JSON configuration documents and rejects unknown fields.
-var Codec = format.New("application/json", Marshal, Unmarshal)
+var Codec = codec.New("application/json", Marshal, Unmarshal)
 
 // Lenient reads and writes JSON data with string durations and ignores unknown fields.
-var Lenient = format.New("application/json", Marshal, func(data []byte, v any) error {
+var Lenient = codec.New("application/json", Marshal, func(data []byte, v any) error {
 	return unmarshal(data, v, options, json.RejectUnknownMembers(false))
 })
 

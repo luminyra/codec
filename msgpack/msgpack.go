@@ -12,11 +12,10 @@ import (
 	"time"
 
 	"github.com/luminyra/codec"
-	"github.com/luminyra/codec/internal/format"
 )
 
 // Codec encodes MessagePack data with the application/vnd.msgpack content type.
-var Codec = format.New("application/vnd.msgpack", Marshal, Unmarshal)
+var Codec = codec.New("application/vnd.msgpack", Marshal, Unmarshal)
 
 // Marshal encodes v as one MessagePack value. Struct fields use their Go
 // names or msgpack tags, with "-" and ",omitempty" supported. A time.Time is a
