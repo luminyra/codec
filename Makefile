@@ -22,11 +22,7 @@ fmt: ## Format all Go files
 fmt-check: ## Check formatting
 	@files="$$(gofmt -l .)"; if [ -n "$$files" ]; then echo "$$files"; exit 1; fi
 
-ifeq ($(GOWORK),off)
-TIDY = $(GO) mod tidy -diff
-else
-TIDY = python3 "$(CURDIR)/scripts/check-tidy.py" "$(GO)"
-endif
+TIDY = GOWORK=off $(GO) mod tidy -diff
 
 tidy: ## Verify dependencies and checksums in each module
 	$(call in_modules,$(TIDY))
