@@ -7,7 +7,7 @@ MODULES := . proto
 export GOWORK := off
 
 .DEFAULT_GOAL := help
-.PHONY: help fmt fmt-check tidy vet fix test race cover bench examples check clean
+.PHONY: help fmt fmt-check tidy vet fix test race cover bench check clean
 
 define in_modules
 	@set -eu; for module in $(MODULES); do echo "== $$module"; (cd "$$module" && $(1)); done
@@ -34,8 +34,11 @@ tidy: ## Verify dependencies and checksums in each module
 vet: ## Run static analysis
 	$(call in_modules,$(GO) vet ./...)
 
-fix: ## Show suggested Go modernizations
-	$(call in_modules,$(GO) fix -diff ./...)
+fix: ## Fail if go fix would change a file in any module (the CI gate)
+	@status=0; for mod in $$(find . -name go.mod -not -path './.git/*' | sort); do \
+		dir=$$(dirname "$$mod"); out=$$(cd "$$dir" && $(GO) fix -diff ./...); \
+		if [ -n "$$out" ]; then printf '%s\n' "$$out"; status=1; fi; \
+	done; exit $$status
 
 test: ## Run the tests
 	$(call in_modules,$(GO) test -count=1 ./...)
@@ -50,10 +53,8 @@ cover: ## Check coverage separately in each module
 bench: ## Save benchmarks in each module (BENCH=regexp, COUNT=runs)
 	$(call in_modules,$(GO) test -run='^$$' -bench='$(BENCH)' -benchmem -count=$(COUNT) ./... > bench.txt && cat bench.txt)
 
-examples: ## Run executable format examples
-	$(call in_modules,$(GO) test -v -count=1 -run='^Example' ./...)
 
-check: fmt-check tidy vet cover examples ## Run repository checks
+check: fmt-check tidy vet fix cover ## Run repository checks
 
 clean: ## Remove coverage and benchmark output
 	$(call in_modules,rm -f coverage.out bench.txt)
