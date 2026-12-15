@@ -890,3 +890,22 @@ func TestExplicitUnion(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+var overflowingBlocks = []byte{2, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0}
+
+func TestZeroWidthBlockOverflow(t *testing.T) {
+	c := codecFor(t, `{"type":"array","items":"null"}`)
+	if err := c.Unmarshal(overflowingBlocks, new(any)); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("expected collection limit, got %v", err)
+	}
+}
+
+func FuzzZeroWidthBlocks(f *testing.F) {
+	c, err := avro.New(avro.Config{Schema: `{"type":"array","items":"null"}`})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(overflowingBlocks)
+	f.Add([]byte{2, 0})
+	f.Fuzz(func(t *testing.T, data []byte) { _ = c.Unmarshal(data, new(any)) })
+}

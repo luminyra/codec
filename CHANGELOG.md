@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Avro rejects zero-width arrays whose combined block counts would overflow the item limit.
+
 ## [0.3.0] - 2026-12-14
 
 Released as `v0.3.0` and `proto/v0.1.1`.

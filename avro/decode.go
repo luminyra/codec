@@ -392,7 +392,7 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 			if limit < 0 && n > int64(d.remaining()) {
 				return nil, fmt.Errorf("avro: array block of %d items exceeds the input", n)
 			}
-			if limit >= 0 && int64(len(out))+n > limit {
+			if limit >= 0 && n > limit-int64(len(out)) {
 				return nil, fmt.Errorf("avro: array of zero-width items exceeds the limit of %d items", limit)
 			}
 			for range n {
