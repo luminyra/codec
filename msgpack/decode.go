@@ -28,6 +28,12 @@ import (
 // cannot hold, returns an error matching [codec.ErrUnsupportedType]. Other
 // errors match [codec.ErrMalformed].
 func Unmarshal(data []byte, v any) error {
+	return UnmarshalWithBudget(data, v, 0)
+}
+
+// UnmarshalWithBudget scales the typed allocation limit by multiplier
+// times the encoded size, with a 1 MiB floor. Zero selects 64.
+func UnmarshalWithBudget(data []byte, v any, multiplier uint64) error {
 	dst := reflect.ValueOf(v)
 	if dst.Kind() != reflect.Pointer || dst.IsNil() {
 		return fmt.Errorf("msgpack: decode requires a non-nil pointer, got %T: %w", v, codec.ErrUnsupportedType)
@@ -40,7 +46,7 @@ func Unmarshal(data []byte, v any) error {
 	if len(in) != 0 {
 		return format.Malformed(errors.New("msgpack: trailing data"))
 	}
-	a := assigner{limit.Destination(len(data))}
+	a := assigner{limit.Destination(len(data), multiplier)}
 	return format.Malformed(a.assign(dst.Elem(), x, 0))
 }
 

@@ -227,6 +227,9 @@ func TestDeterministicMaps(t *testing.T) {
 
 func TestAssignmentBudget(t *testing.T) {
 	type wide struct{ Padding [600 << 10]byte }
+	if err := UnmarshalWithBudget([]byte{0x92, 0x80, 0x80}, new([]wide), 1<<20); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		wire []byte
 		dst  any

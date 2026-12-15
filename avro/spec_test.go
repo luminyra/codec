@@ -923,6 +923,13 @@ func TestAssignmentBudget(t *testing.T) {
 		if err := codecFor(t, tc.schema).Unmarshal(tc.wire, tc.dst); !errors.Is(err, codec.ErrMalformed) {
 			t.Errorf("accepted %s: %v", tc.schema, err)
 		}
+		c, err := avro.New(avro.Config{Schema: tc.schema, BudgetMultiplier: 1 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Unmarshal(tc.wire, tc.dst); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

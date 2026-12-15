@@ -44,13 +44,16 @@ type Config struct {
 	// bytes, which input could otherwise repeat without end. Encoding a
 	// longer array returns an error as well. Zero uses 10,000.
 	MaxCollection int
+	// BudgetMultiplier scales the typed destination allocation bound. Zero selects 64.
+	BudgetMultiplier uint64
 }
 
 type avroCodec struct {
-	writer        *schema
-	reader        *schema
-	id            uint32
-	maxCollection int
+	writer           *schema
+	reader           *schema
+	id               uint32
+	maxCollection    int
+	budgetMultiplier uint64
 }
 
 // New parses the schemas, validates their compatibility, and returns a codec
@@ -83,7 +86,7 @@ func New(cfg Config) (codec.Codec, error) {
 			return nil, fmt.Errorf("avro: incompatible reader schema: %w", err)
 		}
 	}
-	return &avroCodec{writer, reader, uint32(cfg.SchemaID), cfg.MaxCollection}, nil
+	return &avroCodec{writer, reader, uint32(cfg.SchemaID), cfg.MaxCollection, cfg.BudgetMultiplier}, nil
 }
 
 func (c *avroCodec) ContentType() string { return "application/avro" }
@@ -128,7 +131,7 @@ func (c *avroCodec) unmarshal(data []byte, dst reflect.Value) error {
 	if d.remaining() != 0 {
 		return errors.New("avro: trailing data")
 	}
-	a := assigner{limit.Destination(len(data))}
+	a := assigner{limit.Destination(len(data), c.budgetMultiplier)}
 	return a.assign(c.reader, generic, dst.Elem(), 0)
 }
 

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Prefix codec.Decode failures consistently and configure the typed allocation multiplier with msgpack.UnmarshalWithBudget or avro.Config.BudgetMultiplier (default 64, minimum budget 1 MiB).
+
 - Bound typed destination allocations in MessagePack and Avro and reject overflowing Avro time-micros values.
 
 - Avro rejects zero-width arrays whose combined block counts would overflow the item limit.

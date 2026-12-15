@@ -41,11 +41,11 @@ func (f *funcs) Unmarshal(data []byte, v any) error { return f.unmarshal(data, v
 // Decode decodes data into a new value of type T. When T is a pointer type,
 // Decode allocates the value it points to and returns the pointer, so
 // Decode[*Order] and Decode[Order] both work. On error it returns the zero
-// value of T and the error of c.Unmarshal.
+// value of T and wraps the error of c.Unmarshal.
 func Decode[T any](c Codec, data []byte) (T, error) {
 	var v T
 	if c == nil {
-		return v, errors.New("codec: nil codec")
+		return v, errors.New("codec: decode: nil codec")
 	}
 	var dst any = &v
 	if t := reflect.TypeFor[T](); t.Kind() == reflect.Pointer {
@@ -54,7 +54,10 @@ func Decode[T any](c Codec, data []byte) (T, error) {
 	}
 	if err := c.Unmarshal(data, dst); err != nil {
 		var zero T
-		return zero, err
+		if strings.HasPrefix(err.Error(), "codec: decode: ") {
+			return zero, err
+		}
+		return zero, fmt.Errorf("codec: decode: %w", err)
 	}
 	return v, nil
 }
