@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
+Released as `v0.5.0`.
+
+- `toml.Marshal` leaves out keys whose value is nil (a nil pointer, slice or map) instead of failing, so a configuration struct with unset optional sections encodes and reads back unchanged. A nil array item is still an error.
+- The README presents TOML as the configuration format.
+
 ## [proto 0.1.2] - 2026-12-15
 
 Released as `proto/v0.1.2`.

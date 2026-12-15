@@ -203,6 +203,40 @@ func TestNonexistentLocalTimes(t *testing.T) {
 	}
 }
 
+// TOML has no null: nil members are left out and read back as nil.
+func TestMarshalOmitsNil(t *testing.T) {
+	type inner struct {
+		A string `toml:"a"`
+	}
+	type config struct {
+		P *inner         `toml:"p"`
+		S []string       `toml:"s"`
+		M map[string]int `toml:"m"`
+		N string         `toml:"n"`
+		L []inner        `toml:"l"`
+		X map[string]any `toml:"x"`
+	}
+	in := config{N: "kept", L: []inner{{A: "a"}}, X: map[string]any{"gone": nil, "here": 1}}
+	data, err := toml.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "l = [{a = \"a\"}]\nn = \"kept\"\nx = {here = 1}\n"
+	if string(data) != want {
+		t.Fatalf("Marshal = %q, want %q", data, want)
+	}
+	var out config
+	if err := toml.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.P != nil || out.S != nil || out.M != nil || out.N != "kept" || len(out.L) != 1 {
+		t.Errorf("round trip = %+v", out)
+	}
+	if data, err := toml.Marshal(map[string]any{"x": nil}); err != nil || string(data) != "" {
+		t.Errorf("Marshal of only nil = %q, %v; want an empty document", data, err)
+	}
+}
+
 func TestMarshalErrors(t *testing.T) {
 	tests := []struct {
 		name string
@@ -212,8 +246,6 @@ func TestMarshalErrors(t *testing.T) {
 		{"nil root", nil, "root"},
 		{"scalar root", "text", "root"},
 		{"array root", []int{1}, "root"},
-		{"nil member", map[string]any{"x": nil}, "null"},
-		{"nil struct field", struct{ X *string }{}, "null"},
 		{"nil array item", map[string]any{"x": [1]*bool{}}, "[0]"},
 		{"nested overflow", map[string]any{"x": map[string]any{"y": uint64(math.MaxInt64) + 1}}, "y"},
 		{"year", map[string]any{"x": time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}, "year"},

@@ -16,8 +16,10 @@ import (
 // Nested maps and structs are written as inline tables.
 //
 // Exported fields use their Go names unless renamed by a toml tag. The "-"
-// tag skips a field, and the "omitempty" option skips empty fields. Other
-// nil values are errors because TOML has no null value.
+// tag skips a field, and the "omitempty" option skips empty fields. TOML has
+// no null value, so a key whose value is nil, such as a nil pointer, slice or
+// map, is left out, which Unmarshal reads back as the same nil. A nil item of
+// an array is an error.
 //
 // A time.Time is written as an offset date-time, retaining its nanoseconds
 // and UTC offset. A time.Duration, []byte, or encoding.TextMarshaler is
@@ -34,17 +36,22 @@ func Marshal(v any) ([]byte, error) {
 	if err := writeEntries(&b, root, "\n"); err != nil {
 		return nil, fmt.Errorf("toml: %w", err)
 	}
-	if len(root.Keys) != 0 {
+	if b.Len() != 0 {
 		b.WriteByte('\n')
 	}
 	return []byte(b.String()), nil
 }
 
 func writeEntries(b *strings.Builder, table *tree.Node, separator string) error {
-	for i, key := range table.Keys {
-		if i != 0 {
+	written := 0
+	for _, key := range table.Keys {
+		if table.Fields[key].Kind == tree.Null {
+			continue
+		}
+		if written != 0 {
 			b.WriteString(separator)
 		}
+		written++
 		if bareKey(key) {
 			b.WriteString(key)
 		} else {

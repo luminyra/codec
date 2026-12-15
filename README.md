@@ -100,7 +100,7 @@ payloads, err := codec.NewRegistry(json.Lenient, reports)
 - MessagePack stores an integer in a float field when the field represents it exactly, since JavaScript encoders write whole numbers as integers. JSON `null` sets a `time.Duration` to zero.
 - TOML, YAML, Avro and MessagePack sort map keys, so equal values encode to equal bytes. TOML and YAML use the same field names and tags in both directions. Use `-` to skip a field or `,omitempty` to omit an empty field. When multiple fields map to the same key, the shallowest field takes precedence. A tie at that depth returns a marshal error.
 - TOML and YAML write `[]byte` as UTF-8 text. A value implementing `encoding.TextMarshaler` can provide its own text, and `encoding.TextUnmarshaler` reads it back. TOML writes a `time.Time` as an offset date-time.
-- TOML requires a table at the root and has no null value. Use `omitempty` on an optional pointer field to leave it out. Integers outside the signed 64-bit range return an error.
+- TOML requires a table at the root and has no null value. Marshal leaves out keys whose value is nil, such as a nil pointer, slice or map, and Unmarshal reads them back as nil; a nil array item is an error. Integers outside the signed 64-bit range return an error.
 - YAML writes nil as `null` and quotes strings, so values such as `"false"` and `"007"` keep their string type. JSON follows the `encoding/json/v2` defaults for nil maps and slices, writing `{}` and `[]`.
 
 ## Round-trip limits
