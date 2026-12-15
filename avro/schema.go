@@ -460,7 +460,7 @@ func defaultValue(s *schema, raw any) (any, error) {
 		}
 	case kindLong:
 		if n, ok := raw.(number); ok {
-			if v, err := n.Int64(); err == nil {
+			if v, err := n.Int64(); err == nil && (s.logical != "time-micros" || validMicros(v)) {
 				return v, nil
 			}
 		}

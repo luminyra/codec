@@ -224,3 +224,20 @@ func TestDeterministicMaps(t *testing.T) {
 		t.Fatalf("channel key = %v", err)
 	}
 }
+
+func TestAssignmentBudget(t *testing.T) {
+	type wide struct{ Padding [600 << 10]byte }
+	for _, tc := range []struct {
+		wire []byte
+		dst  any
+	}{
+		{[]byte{0x92, 0x80, 0x80}, new([]wide)},
+		{[]byte{0x82, 1, 0x80, 2, 0x80}, new(map[int]wide)},
+		{[]byte{0x92, 0x91, 0x80, 0x91, 0x80}, new([][]wide)},
+		{[]byte{0x92, 0x80, 0x80}, new([]*wide)},
+	} {
+		if err := Unmarshal(tc.wire, tc.dst); !errors.Is(err, codec.ErrMalformed) {
+			t.Errorf("accepted %T: %v", tc.dst, err)
+		}
+	}
+}

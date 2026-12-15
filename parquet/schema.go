@@ -40,8 +40,7 @@ const (
 )
 
 var (
-	timeType     = reflect.TypeFor[time.Time]()
-	durationType = reflect.TypeFor[time.Duration]()
+	timeType = reflect.TypeFor[time.Time]()
 )
 
 // column describes how one struct field is stored.

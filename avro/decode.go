@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/luminyra/codec/internal/limit"
 )
@@ -248,6 +249,12 @@ func zeroWidth(s *schema, seen map[*schema]bool) bool {
 	return false
 }
 
+// Every int32 millisecond value fits in a Duration. Long microseconds
+// require a range check before converting, including schema defaults.
+func validMicros(n int64) bool {
+	return n >= math.MinInt64/int64(time.Microsecond) && n <= math.MaxInt64/int64(time.Microsecond)
+}
+
 // read decodes one datum written with w and resolves it to the generic
 // representation of reader schema r. Depth counts the enclosing records,
 // arrays and maps.
@@ -300,6 +307,9 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 		return promote(int64(v), r.kind), err
 	case kindLong:
 		v, err := d.long()
+		if r.logical == "time-micros" && !validMicros(v) {
+			return nil, errors.New("avro: time-micros overflows time.Duration")
+		}
 		return promote(v, r.kind), err
 	case kindFloat:
 		b, err := d.fixed(4)

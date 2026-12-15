@@ -26,10 +26,6 @@ const (
 	maxDeflateRatio = 1032
 )
 
-// initialValues caps the capacity allocated from a declared value count, so
-// slices grow with the values a page actually holds.
-const initialValues = 1 << 12
-
 // leaf is a top-level primitive column of a file.
 type leaf struct {
 	name     string

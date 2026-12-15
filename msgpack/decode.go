@@ -12,6 +12,7 @@ import (
 
 	"github.com/luminyra/codec"
 	"github.com/luminyra/codec/internal/format"
+	"github.com/luminyra/codec/internal/limit"
 )
 
 // Unmarshal reads one complete MessagePack value into a non-nil pointer.
@@ -39,10 +40,13 @@ func Unmarshal(data []byte, v any) error {
 	if len(in) != 0 {
 		return format.Malformed(errors.New("msgpack: trailing data"))
 	}
-	return format.Malformed(assign(dst.Elem(), x, 0))
+	a := assigner{limit.Destination(len(data))}
+	return format.Malformed(a.assign(dst.Elem(), x, 0))
 }
 
-func assign(dst reflect.Value, x any, depth int) error {
+type assigner struct{ limit.Budget }
+
+func (a *assigner) assign(dst reflect.Value, x any, depth int) error {
 	if depth > maxDepth {
 		return errors.New("msgpack: destination nesting limit exceeded")
 	}
@@ -56,9 +60,12 @@ func assign(dst reflect.Value, x any, depth int) error {
 	}
 	if dst.Kind() == reflect.Pointer {
 		if dst.IsNil() {
+			if err := a.Charge(1, dst.Type().Elem().Size()); err != nil {
+				return err
+			}
 			dst.Set(reflect.New(dst.Type().Elem()))
 		}
-		return assign(dst.Elem(), x, depth+1)
+		return a.assign(dst.Elem(), x, depth+1)
 	}
 	if dst.Type() == reflect.TypeFor[time.Time]() || dst.Type() == reflect.TypeFor[extension]() {
 		if reflect.TypeOf(x) != dst.Type() {
@@ -124,6 +131,9 @@ func assign(dst reflect.Value, x any, depth int) error {
 	case []any:
 		switch dst.Kind() {
 		case reflect.Slice:
+			if err := a.Charge(len(n), dst.Type().Elem().Size()); err != nil {
+				return err
+			}
 			dst.Set(reflect.MakeSlice(dst.Type(), len(n), len(n)))
 		case reflect.Array:
 			if dst.Len() != len(n) {
@@ -133,7 +143,7 @@ func assign(dst reflect.Value, x any, depth int) error {
 			return fmt.Errorf("msgpack: cannot store an array in %s", dst.Type())
 		}
 		for i, item := range n {
-			if err := assign(dst.Index(i), item, depth+1); err != nil {
+			if err := a.assign(dst.Index(i), item, depth+1); err != nil {
 				return fmt.Errorf("msgpack: index %d: %w", i, err)
 			}
 		}
@@ -141,9 +151,9 @@ func assign(dst reflect.Value, x any, depth int) error {
 	case pairs:
 		switch dst.Kind() {
 		case reflect.Struct:
-			return assignStruct(dst, n, depth)
+			return a.assignStruct(dst, n, depth)
 		case reflect.Map:
-			return assignMap(dst, n, depth)
+			return a.assignMap(dst, n, depth)
 		}
 	}
 	switch dst.Kind() {
@@ -162,7 +172,7 @@ func floatOf(dst reflect.Value, f64 float64, f32 float32) float64 {
 	return f64
 }
 
-func assignStruct(dst reflect.Value, items pairs, depth int) error {
+func (a *assigner) assignStruct(dst reflect.Value, items pairs, depth int) error {
 	fields, err := fieldsOf(dst.Type())
 	if err != nil {
 		return err
@@ -176,7 +186,7 @@ func assignStruct(dst reflect.Value, items pairs, depth int) error {
 			return strings.Compare(f.name, key)
 		})
 		if ok {
-			if err := assign(dst.FieldByIndex(fields[i].index), item.value, depth+1); err != nil {
+			if err := a.assign(dst.FieldByIndex(fields[i].index), item.value, depth+1); err != nil {
 				return fmt.Errorf("msgpack: field %q: %w", name, err)
 			}
 		}
@@ -184,18 +194,21 @@ func assignStruct(dst reflect.Value, items pairs, depth int) error {
 	return nil
 }
 
-func assignMap(dst reflect.Value, items pairs, depth int) error {
+func (a *assigner) assignMap(dst reflect.Value, items pairs, depth int) error {
+	if err := a.Charge(len(items), dst.Type().Elem().Size()+dst.Type().Key().Size()); err != nil {
+		return err
+	}
 	m := reflect.MakeMapWithSize(dst.Type(), len(items))
 	for _, item := range items {
 		key := reflect.New(dst.Type().Key()).Elem()
-		if err := assign(key, item.key, depth+1); err != nil {
+		if err := a.assign(key, item.key, depth+1); err != nil {
 			return fmt.Errorf("msgpack: map key: %w", err)
 		}
 		if !key.Comparable() {
 			return fmt.Errorf("msgpack: map key of type %T is not comparable", item.key)
 		}
 		value := reflect.New(dst.Type().Elem()).Elem()
-		if err := assign(value, item.value, depth+1); err != nil {
+		if err := a.assign(value, item.value, depth+1); err != nil {
 			return fmt.Errorf("msgpack: map value: %w", err)
 		}
 		m.SetMapIndex(key, value)

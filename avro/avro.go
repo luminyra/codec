@@ -28,6 +28,7 @@ import (
 
 	"github.com/luminyra/codec"
 	"github.com/luminyra/codec/internal/format"
+	"github.com/luminyra/codec/internal/limit"
 )
 
 // Config specifies the writer schema, optional reader schema, and wire format.
@@ -127,7 +128,8 @@ func (c *avroCodec) unmarshal(data []byte, dst reflect.Value) error {
 	if d.remaining() != 0 {
 		return errors.New("avro: trailing data")
 	}
-	return assign(c.reader, generic, dst.Elem(), 0)
+	a := assigner{limit.Destination(len(data))}
+	return a.assign(c.reader, generic, dst.Elem(), 0)
 }
 
 // fieldError locates a failure inside nested records. Each record on the way

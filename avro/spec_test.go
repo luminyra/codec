@@ -909,3 +909,39 @@ func FuzzZeroWidthBlocks(f *testing.F) {
 	f.Add([]byte{2, 0})
 	f.Fuzz(func(t *testing.T, data []byte) { _ = c.Unmarshal(data, new(any)) })
 }
+
+func TestAssignmentBudget(t *testing.T) {
+	type wide struct{ Padding [600 << 10]byte }
+	for _, tc := range []struct {
+		schema string
+		wire   []byte
+		dst    any
+	}{
+		{`{"type":"array","items":{"type":"record","name":"R","fields":[]}}`, []byte{4, 0}, new([]wide)},
+		{`{"type":"map","values":{"type":"record","name":"R","fields":[]}}`, []byte{4, 2, 'a', 2, 'b', 0}, new(map[string]wide)},
+	} {
+		if err := codecFor(t, tc.schema).Unmarshal(tc.wire, tc.dst); !errors.Is(err, codec.ErrMalformed) {
+			t.Errorf("accepted %s: %v", tc.schema, err)
+		}
+	}
+}
+
+func TestTimeMicrosRange(t *testing.T) {
+	if _, err := avro.New(avro.Config{Schema: `{"type":"record","name":"R","fields":[{"name":"time","type":{"type":"long","logicalType":"time-micros"},"default":9223372036854775807}]}`}); err == nil {
+		t.Fatal("overflowing default")
+	}
+
+	raw := codecFor(t, `"long"`)
+	c := codecFor(t, `{"type":"long","logicalType":"time-micros"}`)
+	for _, v := range []int64{math.MinInt64, math.MaxInt64} {
+		data, err := raw.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dst := range []any{new(any), new(time.Duration)} {
+			if err := c.Unmarshal(data, dst); !errors.Is(err, codec.ErrMalformed) {
+				t.Errorf("accepted %d: %v", v, err)
+			}
+		}
+	}
+}

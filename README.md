@@ -14,6 +14,8 @@ Encode and decode configuration files and application data in Go 1.27 and later.
 | `github.com/luminyra/codec/avro` | Avro records with explicit schemas and optional Confluent wire framing |
 | `github.com/luminyra/codec/parquet` | Parquet row slices and streaming columnar reports |
 
+MessagePack and Avro limit cumulative typed slice elements, map keys and values, and new pointer targets to 64 times the input size, with a 1 MiB minimum. The limit counts Go type sizes and excludes runtime overhead and custom unmarshaler allocations. Avro rejects `time-micros` values outside the range of `time.Duration`.
+
 Protobuf is a separate Go module because it builds on `google.golang.org/protobuf`. Every other format ships in the root module.
 
 <p align="center">
