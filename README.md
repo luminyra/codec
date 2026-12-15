@@ -7,8 +7,8 @@ Encode and decode configuration files and application data in Go 1.27 and later.
 | Import | Format |
 | --- | --- |
 | `github.com/luminyra/codec/json` | Compact JSON via `encoding/json/v2`, with duration strings and strict unknown-field checks on read |
-| `github.com/luminyra/codec/toml` | TOML 1.0, including dotted keys, arrays of tables, and date/time values |
-| `github.com/luminyra/codec/yaml` | Single-document YAML configuration files |
+| `github.com/luminyra/codec/toml` | TOML 1.0 configuration files, including dotted keys, arrays of tables, and date/time values |
+| `github.com/luminyra/codec/yaml` | Single-document YAML files |
 | `github.com/luminyra/codec/msgpack` | MessagePack data with binary values and timestamp extensions |
 | `github.com/luminyra/codec/proto` | Protobuf messages in binary or JSON form |
 | `github.com/luminyra/codec/avro` | Avro records with explicit schemas and optional Confluent wire framing |
