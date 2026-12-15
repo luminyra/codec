@@ -1,4 +1,4 @@
-<img align="right" src="https://images.luminyra.dev/luminyra/github/codec/logo.webp" alt="A coral hand-cranked printing press with brass rollers." width="96" height="96">
+<img align="right" src="https://images.luminyra.dev/luminyra/github/codec/logo-v5.webp" alt="A hand roller pressing a pattern into a paper strip." width="96" height="96">
 
 # codec
 
