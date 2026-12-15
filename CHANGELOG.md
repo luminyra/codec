@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [proto 0.1.2] - 2026-12-15
+
+Released as `proto/v0.1.2`.
+
+- Refresh the protobuf example and use the released codec with consistent decoding errors.
+
 ## [0.4.0] - 2026-12-15
 
 Released as `v0.4.0`.

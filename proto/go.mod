@@ -3,7 +3,7 @@ module github.com/luminyra/codec/proto
 go 1.27
 
 require (
-	github.com/luminyra/codec v0.3.0
+	github.com/luminyra/codec v0.4.0
 	google.golang.org/protobuf v1.36.12
 )
 
