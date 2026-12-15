@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+Released as `v0.4.0`.
+
 - Prefix codec.Decode failures consistently and configure the typed allocation multiplier with msgpack.UnmarshalWithBudget or avro.Config.BudgetMultiplier (default 64, minimum budget 1 MiB).
 
 - Bound typed destination allocations in MessagePack and Avro and reject overflowing Avro time-micros values.
