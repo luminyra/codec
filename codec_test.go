@@ -233,4 +233,17 @@ func TestNewAndDecode(t *testing.T) {
 	if _, err := codec.Decode[order](nil, data); err == nil {
 		t.Fatal("decoded with a nil codec")
 	}
+	// An error of the caller's codec is wrapped even if its text happens to
+	// start with the prefix that Decode adds.
+	userErr := errors.New("codec: decode: bad order")
+	bad := codec.New("application/x-test", json.Marshal, func([]byte, any) error { return userErr })
+	if _, err := codec.Decode[order](bad, data); errors.Unwrap(err) != userErr || err.Error() != "codec: decode: codec: decode: bad order" {
+		t.Fatalf("Decode = %v, want the codec's error wrapped", err)
+	}
+	// A failure that already carries the prefix is not prefixed again.
+	type wide struct{ Padding [600 << 10]byte }
+	if _, err := codec.Decode[[]wide](msgpack.Codec, []byte{0x92, 0x80, 0x80}); !errors.Is(err, codec.ErrMalformed) ||
+		err.Error() != "codec: decode: destination allocation limit exceeded" {
+		t.Fatalf("Decode over the allocation budget = %v", err)
+	}
 }

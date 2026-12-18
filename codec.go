@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/luminyra/codec/internal/limit"
 	"github.com/luminyra/errs"
 )
 
@@ -54,7 +55,7 @@ func Decode[T any](c Codec, data []byte) (T, error) {
 	}
 	if err := c.Unmarshal(data, dst); err != nil {
 		var zero T
-		if strings.HasPrefix(err.Error(), "codec: decode: ") {
+		if errors.Is(err, limit.ErrExceeded) {
 			return zero, err
 		}
 		return zero, fmt.Errorf("codec: decode: %w", err)
