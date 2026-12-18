@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-18
+
+Released as `v0.5.1`.
+
 - `codec.Decode` recognizes its own already-prefixed allocation-limit error by identity instead of by message text, so a codec error that merely starts with `codec: decode: ` is now wrapped like any other.
 
 ## [0.5.0] - 2026-12-16
