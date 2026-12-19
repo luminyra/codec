@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [proto 0.1.3] - 2026-12-19
+
+Released as `proto/v0.1.3`.
+
+### Changed
+
+- proto requires codec v0.5.1.
+
 ## [0.5.1] - 2026-12-18
 
 Released as `v0.5.1`.
