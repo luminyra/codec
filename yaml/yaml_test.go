@@ -1,6 +1,7 @@
 package yaml
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -8,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/limit"
 )
 
 func TestValues(t *testing.T) {
@@ -359,5 +363,58 @@ func TestNestingLimit(t *testing.T) {
 		if err := Unmarshal([]byte(doc), &v); err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
 			t.Errorf("%.20s...: %v", doc, err)
 		}
+	}
+}
+
+// TestLongFlowLine guards against rescanning a single-line flow collection
+// to its end for every scalar in it, which took seconds for 1.8 MB. It
+// compares the fastest of three decodes of two sizes, so the check holds
+// under the race detector too: four times the input must not take sixteen
+// times as long.
+func TestLongFlowLine(t *testing.T) {
+	decode := func(size int) time.Duration {
+		var b strings.Builder
+		b.WriteString("[")
+		items := 1
+		for ; b.Len() < size; items++ {
+			b.WriteString("{a: 1},")
+		}
+		b.WriteString("{a: 1}]\n")
+		doc := []byte(b.String())
+		fastest := time.Duration(math.MaxInt64)
+		for range 3 {
+			var v []map[string]int
+			start := time.Now()
+			if err := Unmarshal(doc, &v); err != nil {
+				t.Fatal(err)
+			}
+			fastest = min(fastest, time.Since(start))
+			if len(v) != items || v[items-1]["a"] != 1 {
+				t.Fatalf("got %d items, want %d", len(v), items)
+			}
+		}
+		return fastest
+	}
+	small, large := decode(200_000), decode(800_000)
+	if large > 8*small {
+		t.Errorf("decoding 4 times the input took %.1f times as long (%v, %v)", float64(large)/float64(small), small, large)
+	}
+}
+
+// TestAllocationBudget checks that a short document cannot make the decoder
+// allocate a wide element type for every item.
+func TestAllocationBudget(t *testing.T) {
+	doc := strings.Repeat("- {}\n", 3000) // 15 KB
+	var wide []struct{ B [1 << 16]byte }
+	err := Unmarshal([]byte(doc), &wide)
+	if !errors.Is(err, limit.ErrExceeded) || !errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("Unmarshal = %v, want the allocation limit", err)
+	}
+	if strings.Count(err.Error(), "limit exceeded") != 1 {
+		t.Errorf("error repeated: %v", err)
+	}
+	var small []struct{ B [64]byte }
+	if err := Unmarshal([]byte(doc), &small); err != nil || len(small) != 3000 {
+		t.Fatalf("Unmarshal = %v, %d items", err, len(small))
 	}
 }

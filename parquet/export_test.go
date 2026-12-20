@@ -245,6 +245,7 @@ func MalformedFiles() []MalformedFile {
 		{"rows of missing columns only", file(int64Col, math.MaxInt32, nil, 0), "limit", readAs[struct{ B *int64 }]},
 		{"dictionary run of 2^31 rows", RepeatedFile("dictionary", math.MaxInt32), "limit", readAs[int64Row]},
 		{"zero-length dictionary of 2^31 entries", file([]malformedColumn{{"A", typeFixed, false}}, 1, dictionaryOf(math.MaxInt32, nil), 0), "zero-length values", readAs[struct{ A [0]byte }]},
+		{"duplicate column names", file([]malformedColumn{{"A", typeInt64, false}, {"A", typeInt64, false}}, 1, nil, 0), `more than one column named "A"`, readAs[int64Row]},
 		{"snappy page claims 1 GiB", file(int64Col, 1, snappyClaim, 1), "corrupt Snappy data", readAs[int64Row]},
 		{"delta binary in a string column", file([]malformedColumn{{"A", typeByteArray, false}}, 1, malformedChunk(1, encDeltaBinary, deltaBody), 0), "encoding 5 cannot hold physical type 6", readAs[stringRow]},
 		{"delta binary in an optional string column", file([]malformedColumn{{"A", typeByteArray, true}}, 1, malformedChunk(1, encDeltaBinary, append([]byte{2, 0, 0, 0, 2, 1}, deltaBody...)), 0), "encoding 5 cannot hold physical type 6", readAs[struct{ A *string }]},

@@ -186,7 +186,7 @@ func readFooter(r io.ReaderAt, size int64) (tstruct, error) {
 	if _, err := r.ReadAt(buf, size-8-n); err != nil {
 		return nil, &readError{err}
 	}
-	tr := thriftReader{data: buf}
+	tr := newThriftReader(buf)
 	return tr.readStruct()
 }
 
@@ -253,6 +253,9 @@ func topLevel(elements []any) (map[string]*leaf, error) {
 		l, err := walk(1)
 		if err != nil {
 			return nil, err
+		}
+		if _, dup := out[l.name]; dup {
+			return nil, fmt.Errorf("parquet: file has more than one column named %q", l.name)
 		}
 		out[l.name] = l
 	}
@@ -367,7 +370,7 @@ func (rr *rowReader) readChunk(meta tstruct, l *leaf, rows int) (*chunk, error) 
 	if _, err := rr.r.ReadAt(data, start); err != nil {
 		return nil, &readError{err}
 	}
-	return &chunk{leaf: l, tr: thriftReader{data: data}, compression: int(meta.i32(4)), left: rows}, nil
+	return &chunk{leaf: l, tr: newThriftReader(data), compression: int(meta.i32(4)), left: rows}, nil
 }
 
 // entry advances to the next entry and reports whether it holds a value.

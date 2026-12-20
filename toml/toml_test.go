@@ -1,12 +1,16 @@
 package toml
 
 import (
+	"errors"
 	"math"
 	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luminyra/codec"
+	"github.com/luminyra/codec/internal/limit"
 )
 
 // decode returns the document as generic values.
@@ -463,5 +467,23 @@ func TestNestingLimit(t *testing.T) {
 	// when decoding.
 	if err := Unmarshal([]byte("x = "+strings.Repeat("{"+key+" = ", 2)+"1}}"), &v); err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
 		t.Errorf("deep dotted inline tables: %v", err)
+	}
+}
+
+// TestAllocationBudget checks that a short document cannot make the decoder
+// allocate a wide element type for every item.
+func TestAllocationBudget(t *testing.T) {
+	doc := "x = [" + strings.Repeat("{},", 3000) + "]\n"
+	var wide struct {
+		X []struct{ B [1 << 16]byte } `toml:"x"`
+	}
+	if err := Unmarshal([]byte(doc), &wide); !errors.Is(err, limit.ErrExceeded) || !errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("Unmarshal = %v, want the allocation limit", err)
+	}
+	var small struct {
+		X []struct{ B [64]byte } `toml:"x"`
+	}
+	if err := Unmarshal([]byte(doc), &small); err != nil || len(small.X) != 3000 {
+		t.Fatalf("Unmarshal = %v, %d items", err, len(small.X))
 	}
 }

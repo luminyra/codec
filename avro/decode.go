@@ -155,6 +155,34 @@ type decoder struct {
 	data          []byte
 	pos           int
 	maxCollection int // items of an array of zero-width items
+	// tree bounds the generic values read builds before they are assigned.
+	// A record of one boolean is a byte of input but a map in memory, so
+	// without it a dense array of small records grows hundreds of times
+	// larger than its encoding.
+	tree limit.Budget
+}
+
+// Estimated heap bytes of the generic values, charged before they are built.
+// They follow the Go runtime closely enough to bound amplification; exact
+// accounting is not the goal.
+const (
+	costMapHeader = 48 // a map's header
+	costMapSlot   = 33 // a string key, an any value and a control byte
+	costItem      = 32 // an array item, allowing for append's growth
+	costBoxed     = 16 // a number or union stored in an any
+)
+
+// charge takes n estimated bytes from the tree budget.
+func (d *decoder) charge(n uint64) error {
+	if n > math.MaxInt {
+		return limit.ErrExceeded
+	}
+	return d.tree.Charge(int(n), 1)
+}
+
+// chargeMap charges a map of n entries, whose slots come in groups of eight.
+func (d *decoder) chargeMap(n int64) error {
+	return d.charge(costMapHeader + uint64((n+7)/8*8)*costMapSlot)
 }
 
 var (
@@ -270,6 +298,9 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 		if i < 0 || i >= int64(len(w.branches)) {
 			return nil, fmt.Errorf("avro: union branch %d out of range", i)
 		}
+		if err := d.charge(costBoxed * 2); err != nil {
+			return nil, err
+		}
 		if r == w {
 			// Without a reader schema the writer's branch is the answer;
 			// resolving it again could pick an earlier promotable branch.
@@ -284,11 +315,20 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 		if !ok {
 			return nil, fmt.Errorf("avro: no branch of the reader union accepts %s", w.display())
 		}
+		if err := d.charge(costBoxed * 2); err != nil {
+			return nil, err
+		}
 		v, err := d.read(w, r.branches[i], depth)
 		return unionValue{i, v}, err
 	}
 	if !matches(w, r) {
 		return nil, fmt.Errorf("avro: writer %s cannot be read as %s", w.display(), r.display())
+	}
+	switch w.kind {
+	case kindInt, kindLong, kindFloat, kindDouble:
+		if err := d.charge(costBoxed); err != nil {
+			return nil, err
+		}
 	}
 	switch w.kind {
 	case kindNull:
@@ -336,11 +376,17 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.charge(costBoxed + uint64(len(b))); err != nil {
+			return nil, err
+		}
 		if r.kind == kindString {
 			return string(b), nil
 		}
 		return slices.Clone(b), nil
 	case kindFixed:
+		if err := d.charge(costBoxed + uint64(w.size)); err != nil {
+			return nil, err
+		}
 		b, err := d.fixed(w.size)
 		return slices.Clone(b), err
 	case kindEnum:
@@ -360,6 +406,9 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 		}
 		return nil, fmt.Errorf("avro: enum %s has no symbol %s", r.name, sym)
 	case kindRecord:
+		if err := d.chargeMap(int64(len(r.fields))); err != nil {
+			return nil, err
+		}
 		out := make(map[string]any, len(r.fields))
 		for _, wf := range w.fields {
 			rf := readerField(r, wf.name)
@@ -405,6 +454,9 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 			if limit >= 0 && n > limit-int64(len(out)) {
 				return nil, fmt.Errorf("avro: array of zero-width items exceeds the limit of %d items", limit)
 			}
+			if err := d.charge(uint64(n) * costItem); err != nil {
+				return nil, err
+			}
 			for range n {
 				v, err := d.read(w.items, r.items, depth+1)
 				if err != nil {
@@ -425,6 +477,9 @@ func (d *decoder) read(w, r *schema, depth int) (any, error) {
 			}
 			if n > int64(d.remaining()) {
 				return nil, fmt.Errorf("avro: map block of %d entries exceeds the input", n)
+			}
+			if err := d.chargeMap(n); err != nil {
+				return nil, err
 			}
 			for range n {
 				k, err := d.bytes()

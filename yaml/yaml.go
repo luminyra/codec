@@ -67,7 +67,7 @@ import (
 func Unmarshal(data []byte, v any) error {
 	root, err := parse(data)
 	if err == nil {
-		err = tree.Decode(root, v, "yaml", resolve)
+		err = tree.Decode(root, v, "yaml", resolve, len(data))
 	}
 	if err != nil {
 		return format.Malformed(fmt.Errorf("yaml: %w", err))
@@ -738,13 +738,13 @@ func (f *flowParser) separator(closing byte) bool {
 // ends at a colon.
 func (f *flowParser) scalar(key bool) *tree.Node {
 	num := f.line
+	// rest runs to the end of the document, not the line: cutting it at the
+	// line end first would rescan a long single-line flow collection for
+	// every scalar in it. The scans below stop at the line end themselves.
 	rest := f.src[f.pos:]
-	if eol := strings.IndexByte(rest, '\n'); eol >= 0 {
-		rest = rest[:eol]
-	}
 	if rest != "" && (rest[0] == '"' || rest[0] == '\'') {
 		end := quoteEnd(rest)
-		if end < 0 {
+		if end < 0 || strings.IndexByte(rest[:end], '\n') >= 0 {
 			fail(num, "quoted strings that span lines are not supported")
 		}
 		f.pos += end
@@ -753,9 +753,9 @@ func (f *flowParser) scalar(key bool) *tree.Node {
 	end := 0
 	for end < len(rest) {
 		c := rest[end]
-		if strings.IndexByte(",[]{}", c) >= 0 ||
+		if strings.IndexByte(",[]{}\n", c) >= 0 ||
 			c == '#' && end > 0 && (rest[end-1] == ' ' || rest[end-1] == '\t') ||
-			c == ':' && (end+1 == len(rest) || strings.IndexByte(" \t,[]{}", rest[end+1]) >= 0) {
+			c == ':' && (end+1 == len(rest) || strings.IndexByte(" \t\n,[]{}", rest[end+1]) >= 0) {
 			break
 		}
 		end++

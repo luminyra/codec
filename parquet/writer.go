@@ -223,8 +223,9 @@ func (w *rowWriter) writeChunk(i int) ([]byte, int64) {
 	}
 	body = append(body, b.data...)
 	compressed, err := w.cfg.Compression.compress(body)
-	if err == nil && (len(body) > math.MaxInt32 || len(compressed) > math.MaxInt32) {
-		err = fmt.Errorf("parquet: column %s page exceeds 2 GiB; use a smaller row group", c.name)
+	// Readers reject pages above maxPage, so a larger one could not be read back.
+	if err == nil && (len(body) > maxPage || len(compressed) > maxPage) {
+		err = fmt.Errorf("parquet: column %s page exceeds 1 GiB; use a smaller row group", c.name)
 	}
 	if err != nil {
 		w.err = err

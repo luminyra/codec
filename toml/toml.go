@@ -47,7 +47,7 @@ import (
 func Unmarshal(data []byte, v any) error {
 	root, err := parse(data)
 	if err == nil {
-		err = tree.Decode(root, v, "toml", nil)
+		err = tree.Decode(root, v, "toml", nil, len(data))
 	}
 	if err != nil {
 		return format.Malformed(fmt.Errorf("toml: %w", err))

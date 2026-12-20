@@ -177,14 +177,30 @@ func int96Nanos(b []byte) int64 {
 
 // hybrid reads the RLE/bit-packing hybrid encoding one value at a time. A run
 // is expanded only as it is read, so a header of a few bytes that repeats a
-// value millions of times costs no memory.
+// value millions of times costs no memory, and a bit-packed run is read in
+// place rather than unpacked into a slice 64 times its size.
 type hybrid struct {
 	data   []byte
 	width  int
 	left   int    // values not yet read
 	run    uint64 // repeats of value left in the current run
 	value  int
-	packed []int // unread values of the current bit-packed run
+	packed []byte // the current bit-packed run
+	bit    int    // offset in packed of its next value, in bits
+	unread int    // values of the bit-packed run not yet read
+}
+
+// nextPacked returns the next value of the bit-packed run.
+func (h *hybrid) nextPacked() int {
+	var acc uint64
+	first := h.bit / 8
+	shift := uint(h.bit % 8)
+	for i, b := range h.packed[first:min(len(h.packed), (h.bit+h.width+7)/8)] {
+		acc |= uint64(b) << (8 * i)
+	}
+	h.bit += h.width
+	h.unread--
+	return int(acc >> shift & (uint64(1)<<h.width - 1))
 }
 
 func newHybrid(data []byte, width, n int) (*hybrid, error) {
@@ -226,7 +242,7 @@ func (h *hybrid) load() error {
 	if size > len(h.data) {
 		return errEncoding
 	}
-	h.packed = unpack(h.data[:size], h.width, int(groups)*8)
+	h.packed, h.bit, h.unread = h.data[:size], 0, int(groups)*8
 	h.data = h.data[size:]
 	return nil
 }
@@ -236,7 +252,7 @@ func (h *hybrid) next() (int, error) {
 	if h.left <= 0 {
 		return 0, errEncoding
 	}
-	for h.run == 0 && len(h.packed) == 0 {
+	for h.run == 0 && h.unread == 0 {
 		if err := h.load(); err != nil {
 			return 0, err
 		}
@@ -246,9 +262,7 @@ func (h *hybrid) next() (int, error) {
 		h.run--
 		return h.value, nil
 	}
-	v := h.packed[0]
-	h.packed = h.packed[1:]
-	return v, nil
+	return h.nextPacked(), nil
 }
 
 // count returns how many of the values not yet read equal v, reading runs
@@ -256,7 +270,7 @@ func (h *hybrid) next() (int, error) {
 func (h *hybrid) count(v int) (int, error) {
 	n := 0
 	for h.left > 0 {
-		for h.run == 0 && len(h.packed) == 0 {
+		for h.run == 0 && h.unread == 0 {
 			if err := h.load(); err != nil {
 				return 0, err
 			}
@@ -269,34 +283,15 @@ func (h *hybrid) count(v int) (int, error) {
 			h.run, h.left = 0, h.left-take
 			continue
 		}
-		take := min(len(h.packed), h.left)
-		for _, p := range h.packed[:take] {
-			if p == v {
+		take := min(h.unread, h.left)
+		for range take {
+			if h.nextPacked() == v {
 				n++
 			}
 		}
-		h.packed, h.left = nil, h.left-take
+		h.unread, h.left = 0, h.left-take
 	}
 	return n, nil
-}
-
-// unpack reads n little-endian bit-packed values of the given width.
-func unpack(data []byte, width, n int) []int {
-	out := make([]int, n)
-	var acc uint64
-	var have int
-	mask := uint64(1)<<width - 1
-	for i := range out {
-		for have < width {
-			acc |= uint64(data[0]) << have
-			data = data[1:]
-			have += 8
-		}
-		out[i] = int(acc & mask)
-		acc >>= width
-		have -= width
-	}
-	return out
 }
 
 // encodeRuns writes levels as RLE runs of the hybrid encoding.

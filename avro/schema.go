@@ -71,7 +71,10 @@ type field struct {
 // shortName returns the unqualified name used when matching named schemas
 // across versions, as the specification permits.
 func shortName(full string) string {
-	return full[strings.LastIndexByte(full, '.')+1:]
+	if _, name, ok := strings.CutLast(full, "."); ok {
+		return name
+	}
+	return full
 }
 
 func (s *schema) display() string {
@@ -285,8 +288,8 @@ func (p *parser) define(s *schema, obj map[string]any, namespace string) (string
 }
 
 func namespaceOf(full string) string {
-	if i := strings.LastIndexByte(full, '.'); i >= 0 {
-		return full[:i]
+	if namespace, _, ok := strings.CutLast(full, "."); ok {
+		return namespace
 	}
 	return ""
 }

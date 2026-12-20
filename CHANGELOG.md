@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+Released as `v0.6.0`.
+
+### Changed
+
+- TOML and YAML decoding counts typed slice elements, arrays, map entries and new pointer targets against the same allocation budget as MessagePack and Avro: 64 times the document size, with a 1 MiB minimum. A 15 KB document can no longer fill hundreds of megabytes of wide structs; going past the budget returns an error matching `codec.ErrMalformed`.
+- Avro also charges the generic values it builds before assignment against a budget of the same size, estimated from their heap cost. A 1 MiB array of one-field records no longer allocates over 400 MB; with the default `BudgetMultiplier` such dense input is rejected, and a larger multiplier accepts it.
+- Parquet writers reject pages over 1 GiB instead of 2 GiB, the bound readers apply, so files with 1 to 2 GiB pages are no longer written and then unreadable.
+- Parquet readers reject a file whose top-level columns share a name instead of using the last one.
+
+### Fixed
+
+- YAML parses a long single-line flow collection in linear time. A 1.8 MB `[{a: 1}, …]` line took about 5 seconds because every scalar rescanned the rest of the line.
+- Parquet file metadata is bounded at 64 times its size, and empty Thrift structs no longer allocate a map each, so a 1 MiB footer cannot allocate tens of megabytes before the reader fails.
+- Parquet bit-packed runs are read in place instead of being expanded up front into a slice 64 times their size.
+
 ## [proto 0.1.3] - 2026-12-19
 
 Released as `proto/v0.1.3`.

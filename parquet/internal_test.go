@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -298,7 +299,7 @@ func TestThriftReader(t *testing.T) {
 	w.field(31, tSet)
 	w.buf = append(w.buf, 1<<4|tI32, 4)
 	w.end()
-	r := thriftReader{data: w.buf}
+	r := newThriftReader(w.buf)
 	s, err := r.readStruct()
 	if err != nil {
 		t.Fatal(err)
@@ -318,7 +319,7 @@ func TestThriftReader(t *testing.T) {
 		{0x17, 0, 0}, {0x1d}, {0x13}, {0x05, 0xff, 0xff, 0x7f}, {0x05}, {0x1c, 0x1c, 0x1c},
 		{0x19, 0x31, 1, 2, 0},
 	} {
-		r := thriftReader{data: bad}
+		r := newThriftReader(bad)
 		if _, err := r.readStruct(); err == nil {
 			t.Errorf("accepted %x", bad)
 		}
@@ -332,7 +333,7 @@ func TestThriftReader(t *testing.T) {
 		append([]byte{0x1b}, bytes.Repeat([]byte{1, 0xbb}, maxThriftDepth+2)...),
 		append([]byte{0x19, 0x1c}, bytes.Repeat([]byte{0x19}, maxThriftDepth)...),
 	} {
-		r = thriftReader{data: deep}
+		r = newThriftReader(deep)
 		if _, err := r.readStruct(); err == nil || !strings.Contains(err.Error(), "nesting exceeds") {
 			t.Errorf("deep nesting %x...: %v", deep[:4], err)
 		}
@@ -342,7 +343,7 @@ func TestThriftReader(t *testing.T) {
 	}
 	// Lists of structs just below the bound still decode.
 	ok := append(bytes.Repeat([]byte{0x19, 0x1c}, maxThriftDepth/2-1), bytes.Repeat([]byte{0}, maxThriftDepth/2)...)
-	r = thriftReader{data: ok}
+	r = newThriftReader(ok)
 	if _, err := r.readStruct(); err != nil {
 		t.Errorf("%d levels: %v", maxThriftDepth, err)
 	}
@@ -572,5 +573,74 @@ func TestPageValues(t *testing.T) {
 		if _, err := fill(tc.data, tc.encoding, tc.l, tc.dict, tc.n); err == nil {
 			t.Errorf("%s: accepted", tc.name)
 		}
+	}
+}
+
+// TestHybridPackedInPlace checks that a bit-packed run is read in place: a
+// run of a million groups once became a 64 MB slice before its first value,
+// and that values of every width cross byte boundaries correctly.
+func TestHybridPackedInPlace(t *testing.T) {
+	const groups = 1 << 20
+	data := binary.AppendUvarint(nil, groups<<1|1)
+	data = append(data, bytes.Repeat([]byte{0xaa}, groups)...)
+	allocs := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			h, _ := newHybrid(data, 1, 3)
+			for range 3 {
+				if _, err := h.next(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	}).AllocedBytesPerOp()
+	if allocs > 1<<10 {
+		t.Errorf("reading 3 values allocated %d bytes", allocs)
+	}
+	for width := 1; width <= 32; width++ {
+		want := make([]int, 16)
+		var packed []byte
+		var acc uint64
+		have := 0
+		for i := range want {
+			want[i] = int(rand.Uint64() & (1<<width - 1))
+			acc |= uint64(want[i]) << have
+			for have += width; have >= 8; have -= 8 {
+				packed = append(packed, byte(acc))
+				acc >>= 8
+			}
+		}
+		data := append(binary.AppendUvarint(nil, 2<<1|1), packed...)
+		got, err := decodeHybrid(data, width, len(want))
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("width %d: %v, %v, want %v", width, got, err, want)
+		}
+	}
+}
+
+// TestFooterAllocation checks that metadata cannot allocate far more than
+// its size: a footer of a million empty structs once took 81 MB.
+func TestFooterAllocation(t *testing.T) {
+	const n = 1 << 20
+	footer := []byte{0x49, 0xfc} // field 4: a list of structs
+	footer = binary.AppendUvarint(footer, n)
+	footer = append(footer, make([]byte, n)...) // empty structs
+	footer = append(footer, 0)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r := newThriftReader(footer)
+	s, err := r.readStruct()
+	runtime.ReadMemStats(&after)
+	if err != nil || len(s.list(4)) != n {
+		t.Fatalf("readStruct = %d items, %v", len(s.list(4)), err)
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 40<<20 {
+		t.Errorf("allocated %d MB for a %d-byte footer", alloc>>20, len(footer))
+	}
+	// Going past the budget is an error.
+	r = newThriftReader([]byte{0x49, 0xa9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	r.budget = 100
+	if _, err := r.readStruct(); err == nil || !strings.Contains(err.Error(), "allocation limit") {
+		t.Errorf("over the budget = %v", err)
 	}
 }

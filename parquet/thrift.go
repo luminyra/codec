@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"github.com/luminyra/codec/internal/limit"
 )
 
 // Thrift compact protocol type identifiers.
@@ -102,6 +104,30 @@ type thriftReader struct {
 	data  []byte
 	pos   int
 	depth int
+	// budget bounds the estimated heap bytes of the decoded values. An
+	// empty struct or a list item is one byte of input but a map or slot in
+	// memory, so a footer of nothing else would otherwise grow far larger
+	// than its encoding.
+	budget limit.Budget
+}
+
+func newThriftReader(data []byte) thriftReader {
+	return thriftReader{data: data, budget: limit.Destination(len(data), 0)}
+}
+
+// Estimated heap bytes of decoded metadata values.
+const (
+	costStruct = 48 // a struct's map header
+	costField  = 40 // a struct field: a map slot and its boxed value
+	costItem   = 16 // a list item
+)
+
+// charge takes count values of size bytes from the budget.
+func (r *thriftReader) charge(count uint64, size uintptr) error {
+	if count > math.MaxInt32 || r.budget.Charge(int(count), size) != nil {
+		return fmt.Errorf("%w: metadata exceeds the allocation limit", errThrift)
+	}
+	return nil
 }
 
 // maxThriftDepth bounds nested structs, lists, sets and maps together.
@@ -147,7 +173,7 @@ func (r *thriftReader) readStruct() (tstruct, error) {
 		return nil, err
 	}
 	defer leave()
-	s := tstruct{}
+	var s tstruct // allocated with the first field, so an empty struct costs nothing
 	var id int16
 	for {
 		b, err := r.byte()
@@ -166,6 +192,15 @@ func (r *thriftReader) readStruct() (tstruct, error) {
 				return nil, errThrift
 			}
 			id = int16(v)
+		}
+		if s == nil {
+			if err := r.charge(1, costStruct); err != nil {
+				return nil, err
+			}
+			s = tstruct{}
+		}
+		if err := r.charge(1, costField); err != nil {
+			return nil, err
 		}
 		v, err := r.value(typ)
 		if err != nil {
@@ -220,6 +255,9 @@ func (r *thriftReader) value(typ byte) (any, error) {
 		// Each element occupies at least one byte, except booleans in a list.
 		if n > uint64(len(r.data)-r.pos) {
 			return nil, errThrift
+		}
+		if err := r.charge(n+2, costItem); err != nil { // the items and the boxed slice
+			return nil, err
 		}
 		out := make([]any, 0, n)
 		for range n {

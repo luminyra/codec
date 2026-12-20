@@ -44,7 +44,10 @@ type Config struct {
 	// bytes, which input could otherwise repeat without end. Encoding a
 	// longer array returns an error as well. Zero uses 10,000.
 	MaxCollection int
-	// BudgetMultiplier scales the typed destination allocation bound. Zero selects 64.
+	// BudgetMultiplier scales the allocation bounds of a decode. Zero
+	// selects 64. Unmarshal first reads the input into generic values and
+	// then stores them in the destination; each step may allocate an
+	// estimated multiplier times the input size, with a 1 MiB minimum.
 	BudgetMultiplier uint64
 }
 
@@ -123,7 +126,8 @@ func (c *avroCodec) unmarshal(data []byte, dst reflect.Value) error {
 		}
 		data = data[5:]
 	}
-	d := decoder{data: data, maxCollection: c.maxCollection}
+	budget := limit.Destination(len(data), c.budgetMultiplier)
+	d := decoder{data: data, maxCollection: c.maxCollection, tree: budget}
 	generic, err := d.read(c.writer, c.reader, 0)
 	if err != nil {
 		return err
@@ -131,7 +135,7 @@ func (c *avroCodec) unmarshal(data []byte, dst reflect.Value) error {
 	if d.remaining() != 0 {
 		return errors.New("avro: trailing data")
 	}
-	a := assigner{limit.Destination(len(data), c.budgetMultiplier)}
+	a := assigner{budget}
 	return a.assign(c.reader, generic, dst.Elem(), 0)
 }
 

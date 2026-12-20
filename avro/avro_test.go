@@ -2,10 +2,12 @@ package avro_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/luminyra/codec"
 	"github.com/luminyra/codec/avro"
+	"github.com/luminyra/codec/internal/limit"
 )
 
 const (
@@ -255,5 +258,35 @@ func TestTruncatedFieldPath(t *testing.T) {
 	_, err = flat.Marshal(map[string]any{"s": map[string]any{"id": "x"}})
 	if err == nil || err.Error() != "avro: cannot encode string as long: codec: unsupported type (field R.s > S.id)" {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// TestGenericTreeBudget checks that the generic values built before
+// assignment count against an allocation bound: 1 MiB of one-boolean records
+// once allocated over 400 MB.
+func TestGenericTreeBudget(t *testing.T) {
+	const n = 1 << 20
+	schema := `{"type":"array","items":{"type":"record","name":"R","fields":[{"name":"b","type":"boolean"}]}}`
+	data := binary.AppendVarint(nil, n)
+	data = append(data, bytes.Repeat([]byte{1}, n)...)
+	data = append(data, 0)
+	type rec struct {
+		B bool `avro:"b"`
+	}
+	c := mustCodec(t, avro.Config{Schema: schema})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var out []rec
+	err := c.Unmarshal(data, &out)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, limit.ErrExceeded) || !errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("Unmarshal = %v, want the allocation limit", err)
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 128<<20 {
+		t.Errorf("allocated %d MB for %d bytes of input", alloc>>20, len(data))
+	}
+	big := mustCodec(t, avro.Config{Schema: schema, BudgetMultiplier: 1024})
+	if err := big.Unmarshal(data, &out); err != nil || len(out) != n || !out[n-1].B {
+		t.Fatalf("Unmarshal with a larger budget = %v, %d items", err, len(out))
 	}
 }

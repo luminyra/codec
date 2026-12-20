@@ -74,13 +74,17 @@ type Time struct {
 // plain resolves a plain scalar stored in an any.
 //
 // Decode reports every problem it finds, each with its line and key path.
-// Maps and lists nested deeper than [limit.MaxDepth] are an error.
-func Decode(root *Node, v any, tag string, plain func(string) (any, error)) error {
+// Maps and lists nested deeper than [limit.MaxDepth] are an error. The typed
+// slices, arrays, maps and pointers it allocates share a [limit.Budget]
+// scaled from input, the size of the document in bytes, so a short document
+// cannot fill a wide element type thousands of times over; going past it is
+// an error that matches [limit.ErrExceeded] and ends the decode.
+func Decode(root *Node, v any, tag string, plain func(string) (any, error), input int) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return fmt.Errorf("cannot decode into %T: need a non-nil pointer: %w", v, codec.ErrUnsupportedType)
 	}
-	d := &decoder{tag: tag, plain: plain}
+	d := &decoder{tag: tag, plain: plain, budget: limit.Destination(input, 0)}
 	d.decode(root, rv.Elem(), 0)
 	return errors.Join(d.errs...)
 }
@@ -98,6 +102,21 @@ type decoder struct {
 	// path leads to the current node. It is rendered only when an error
 	// names it, so decoding does not build a string for every node.
 	path []segment
+	// budget bounds the typed allocations; exceeded stops the decode once
+	// it runs out.
+	budget   limit.Budget
+	exceeded bool
+}
+
+// charge takes count values of type t from the budget, recording the error
+// and reporting false when they do not fit.
+func (d *decoder) charge(n *Node, count int, t reflect.Type) bool {
+	if err := d.budget.Charge(count, t.Size()); err != nil {
+		d.fail(n, "%w", err)
+		d.exceeded = true
+		return false
+	}
+	return true
 }
 
 func (d *decoder) pathString() string {
@@ -132,6 +151,9 @@ func (d *decoder) fail(n *Node, format string, args ...any) {
 // would otherwise follow without end.
 func (d *decoder) decode(n *Node, v reflect.Value, depth int) {
 	t := v.Type()
+	if d.exceeded {
+		return
+	}
 	if depth > limit.MaxDepth {
 		d.fail(n, "nesting exceeds %d levels", limit.MaxDepth)
 		return
@@ -156,6 +178,9 @@ func (d *decoder) decode(n *Node, v reflect.Value, depth int) {
 		}
 	case t.Kind() == reflect.Pointer:
 		if v.IsNil() {
+			if !d.charge(n, 1, t.Elem()) {
+				return
+			}
 			v.Set(reflect.New(t.Elem()))
 		}
 		if t.Elem().Kind() == reflect.Pointer {
@@ -185,8 +210,14 @@ func (d *decoder) decode(n *Node, v reflect.Value, depth int) {
 				d.fail(n, "want %d items for %s, got %d", t.Len(), t, len(n.Items))
 				return
 			}
+			if !d.charge(n, 1, t) {
+				return
+			}
 			out = reflect.New(t).Elem()
 		} else {
+			if !d.charge(n, len(n.Items), t.Elem()) {
+				return
+			}
 			out = reflect.MakeSlice(t, len(n.Items), len(n.Items))
 		}
 		for i, item := range n.Items {
@@ -198,6 +229,9 @@ func (d *decoder) decode(n *Node, v reflect.Value, depth int) {
 	case t.Kind() == reflect.Map && t.Key().Kind() == reflect.String:
 		if n.Kind != Map {
 			d.fail(n, "want a table for %s", t)
+			return
+		}
+		if !d.charge(n, len(n.Keys), t.Key()) || !d.charge(n, len(n.Keys), t.Elem()) {
 			return
 		}
 		if v.IsNil() {

@@ -143,15 +143,15 @@ func TestDecodeNestingLimit(t *testing.T) {
 		return n
 	}
 	var generic any
-	if err := tree.Decode(deep(512), &generic, "toml", nil); err != nil {
+	if err := tree.Decode(deep(512), &generic, "toml", nil, 0); err != nil {
 		t.Fatalf("512 levels into any: %v", err)
 	}
 	var typed [][][]int
-	if err := tree.Decode(deep(3), &typed, "toml", nil); err != nil || typed[0][0][0] != 1 {
+	if err := tree.Decode(deep(3), &typed, "toml", nil, 0); err != nil || typed[0][0][0] != 1 {
 		t.Fatalf("got %v, %v", typed, err)
 	}
 	for _, dst := range []any{&generic, new([]any)} {
-		err := tree.Decode(deep(10_000), dst, "toml", nil)
+		err := tree.Decode(deep(10_000), dst, "toml", nil, 0)
 		if err == nil || !strings.Contains(err.Error(), "nesting exceeds 512 levels") {
 			t.Fatalf("10,000 levels into %T: %v", dst, err)
 		}
@@ -163,7 +163,7 @@ func TestDecodeNestingLimit(t *testing.T) {
 	// A self-referential pointer type is bounded too.
 	type ptr *ptr
 	var p ptr
-	if err := tree.Decode(deep(0), &p, "toml", nil); err == nil {
+	if err := tree.Decode(deep(0), &p, "toml", nil, 0); err == nil {
 		t.Fatal("decoded through an endless pointer type")
 	}
 	// Paths are built only for errors: a valid deep document allocates
@@ -171,7 +171,7 @@ func TestDecodeNestingLimit(t *testing.T) {
 	doc := deep(512)
 	allocs := testing.AllocsPerRun(5, func() {
 		var v any
-		if err := tree.Decode(doc, &v, "toml", nil); err != nil {
+		if err := tree.Decode(doc, &v, "toml", nil, 0); err != nil {
 			t.Fatal(err)
 		}
 	})
