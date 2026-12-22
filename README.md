@@ -2,7 +2,7 @@
 
 # codec
 
-Encode and decode configuration files and application data in Go 1.27 and later. The root module, including MessagePack, Avro and Parquet, depends on the standard library and the Luminyra coll and errs packages. Each format implements `codec.Codec` with a media type, marshal and unmarshal methods.
+Encode and decode configuration files and application data in Go 1.27 and later. The root module, including MessagePack, Avro, Parquet and CSV, depends on the standard library and the Luminyra coll and errs packages. Each format implements `codec.Codec` with a media type, marshal and unmarshal methods.
 
 | Import | Format |
 | --- | --- |
@@ -13,8 +13,9 @@ Encode and decode configuration files and application data in Go 1.27 and later.
 | `github.com/luminyra/codec/proto` | Protobuf messages in binary or JSON form |
 | `github.com/luminyra/codec/avro` | Avro records with explicit schemas and optional Confluent wire framing |
 | `github.com/luminyra/codec/parquet` | Parquet row slices and streaming columnar reports |
+| `github.com/luminyra/codec/csv` | CSV and TSV row slices and streaming tabular reports, with UTF-8 BOM and formula protection |
 
-MessagePack, Avro, TOML and YAML limit cumulative typed slice elements, array values, map keys and values, and new pointer targets to 64 times the input size, with a 1 MiB minimum, and return an error matching `codec.ErrMalformed` beyond it. Avro also bounds the generic values it reads before storing them, by an estimate of their heap size, with a separate budget of the same size, so a dense array of small records can need a larger multiplier. Use msgpack.UnmarshalWithBudget or avro.Config.BudgetMultiplier to change the multiplier (zero selects 64); TOML and YAML always use 64. codec.Decode prefixes failures with “codec: decode:” and preserves the error chain. The limit counts Go type sizes and excludes runtime overhead and custom unmarshaler allocations. Avro rejects `time-micros` values outside the range of `time.Duration`.
+MessagePack, Avro, TOML, YAML and CSV limit cumulative typed slice elements, array values, map keys and values, and new pointer targets to 64 times the input size, with a 1 MiB minimum, and return an error matching `codec.ErrMalformed` beyond it. Avro also bounds the generic values it reads before storing them, by an estimate of their heap size, with a separate budget of the same size, so a dense array of small records can need a larger multiplier. Use `msgpack.UnmarshalWithBudget`, `avro.Config.BudgetMultiplier` or `csv.CodecConfig.MaxBytes` to change the bound (zero selects the default); TOML and YAML always use 64. `codec.Decode` prefixes failures with “codec: decode:” and preserves the error chain. The limit counts Go type sizes and excludes runtime overhead and custom unmarshaler allocations. Avro rejects `time-micros` values outside the range of `time.Duration`.
 
 Protobuf is a separate Go module because it builds on `google.golang.org/protobuf`. Every other format ships in the root module.
 
@@ -92,11 +93,21 @@ if err != nil {
 payloads, err := codec.NewRegistry(json.Lenient, reports)
 ```
 
+### CSV
+
+`csv.Codec` (`text/csv`), along with `csv.Marshal` and `csv.Unmarshal`, encodes a slice of structs (or a pointer to one) as CSV and decodes into a pointer to a slice, matching columns by header name. Exported fields define columns in declaration order, `csv` tags set header names and options (`-` to omit, `omitempty` to map zero values to and from empty cells, and `date` to format `time.Time` as `YYYY-MM-DD`), and untagged embedded structs promote their fields unless they implement `encoding.TextMarshaler` or `encoding.TextUnmarshaler`. Pointer fields represent optional values (`nil` writes an empty cell and an empty cell reads as `nil`). Supported field types include primitives, `string`, `[]byte` (as UTF-8 text), `time.Time` (RFC 3339 by default), `time.Duration` (duration strings), and types implementing `encoding.TextMarshaler` or `encoding.TextUnmarshaler`.
+
+For large exports and imports, `csv.NewWriter[T]` and `csv.NewReader[T]` stream rows in batches with bounded memory, and `Reader.All` returns an `iter.Seq2[T, error]` iterator that closes the reader when the loop finishes or breaks. Configure delimiters (such as `'\t'` for TSV), CRLF line endings, headerless positional mode, comments, and `StrictHeaders` (rejecting unknown CSV columns and missing non-pointer struct fields) via `WriterConfig`, `ReaderConfig`, and `csv.NewCodec`.
+
+Writers protect against spreadsheet formula injection by default (`EscapeFormulas`), prefixing text cells beginning with `=`, `+`, `-`, `@`, `\t`, or `\r` with a single quote while preserving typed numeric fields, `time.Duration` values, and plain negative decimal numbers such as `"-12.34"`. Set `WriterConfig.Formulas` to `csv.AllowFormulas` for lossless machine-to-machine round-trips, or `csv.RejectFormulas` to refuse formula cells. Set `WriterConfig.WriteBOM` to emit a UTF-8 BOM for spreadsheet tools such as Microsoft Excel; readers strip a leading UTF-8 BOM automatically and reject invalid UTF-8 and duplicate header names.
+
+Decoding errors return `*csv.RowError` carrying the 1-based data row, source line number, and column name, and matching `codec.ErrMalformed`. Readers bound each record to `ReaderConfig.MaxRowBytes` (16 MiB by default) and optional `ReaderConfig.MaxRows`, and `Codec.Unmarshal` bounds cumulative allocations to `CodecConfig.MaxBytes` (defaulting to the larger of 1 MiB and 64 times the input size).
+
 ## Encoding behavior
 
 - The three configuration packages encode a `time.Duration` as a string such as `"30s"`. Pass a pointer to the original Go type to recover typed values when reading.
 - MessagePack, Avro, TOML and YAML limit nesting to 512 levels when decoding and encoding and return an error beyond it, so hostile input cannot exhaust the stack.
-- Every format returns an error matching `codec.ErrUnsupportedType` for a Go type it cannot hold, such as a channel, and for an `Unmarshal` target that is not a non-nil pointer. Other decoding errors match `codec.ErrMalformed`: invalid or truncated input, a value that does not fit its field, or input beyond a decoding limit. Both carry machine-readable codes for `errs.Code`: `CODEC_UNSUPPORTED_TYPE` and `CODEC_MALFORMED`. Only a failure of the `io.ReaderAt` behind a Parquet reader matches neither.
+- Every format returns an error matching `codec.ErrUnsupportedType` for a Go type it cannot hold, such as a channel, and for an `Unmarshal` target that is not a non-nil pointer. Other decoding errors match `codec.ErrMalformed`: invalid or truncated input, a value that does not fit its field, or input beyond a decoding limit. Both carry machine-readable codes for `errs.Code`: `CODEC_UNSUPPORTED_TYPE` and `CODEC_MALFORMED`. Only a failure of the `io.ReaderAt` behind a Parquet reader or the `io.Reader` behind a CSV reader matches neither.
 - MessagePack stores an integer in a float field when the field represents it exactly, since JavaScript encoders write whole numbers as integers. JSON `null` sets a `time.Duration` to zero.
 - TOML, YAML, Avro and MessagePack sort map keys, so equal values encode to equal bytes. TOML and YAML use the same field names and tags in both directions. Use `-` to skip a field or `,omitempty` to omit an empty field. When multiple fields map to the same key, the shallowest field takes precedence. A tie at that depth returns a marshal error.
 - TOML and YAML write `[]byte` as UTF-8 text. A value implementing `encoding.TextMarshaler` can provide its own text, and `encoding.TextUnmarshaler` reads it back. TOML writes a `time.Time` as an offset date-time.
@@ -111,6 +122,7 @@ payloads, err := codec.NewRegistry(json.Lenient, reports)
 - In a TOML document decoded into `any`, a local date, time or date-time becomes a string. Marshaling writes that string in quotes. A `time.Time` field uses `time.Local` for such literals and writes an offset date-time. A civil time skipped by a clock change returns an error when decoded into `time.Time`.
 - TOML and YAML reject numeric overflow and nonzero floats that would round to zero. For an integer literal decoded into a float field, use a width that can represent its value exactly. Fractional values use the rounding of the target float type. Go times and durations have nanosecond precision. Convert a `time.Time` with a sub-minute UTC offset to UTC before marshaling.
 - Decoding keeps values, and marshaling writes a fresh document. Comments, original quoting, key order and layout do not survive this process. YAML block strings retain their value, including whether the final content line ended in a newline.
+- In CSV, pointer fields decode empty cells as `nil`, so a non-nil pointer to an empty string (`*string`) reads back as `nil`. Under the default `csv.EscapeFormulas` policy, text cells beginning with formula trigger characters are prefixed with `'`; set `WriterConfig.Formulas` to `csv.AllowFormulas` when lossless round-trips of such strings are required.
 
 ## YAML support
 

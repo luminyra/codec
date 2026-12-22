@@ -8,6 +8,7 @@ import (
 
 	"github.com/luminyra/codec"
 	"github.com/luminyra/codec/avro"
+	"github.com/luminyra/codec/csv"
 	"github.com/luminyra/codec/json"
 	"github.com/luminyra/codec/msgpack"
 	"github.com/luminyra/codec/parquet"
@@ -96,10 +97,11 @@ func TestErrorClasses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []codec.Codec{json.Codec, json.Lenient, toml.Codec, yaml.Codec, msgpack.Codec, recordSchema, parquet.Codec} {
+	for _, c := range []codec.Codec{json.Codec, json.Lenient, toml.Codec, yaml.Codec, msgpack.Codec, recordSchema, parquet.Codec, csv.Codec} {
 		name := c.ContentType()
+		tabular := c == parquet.Codec || c == csv.Codec
 		good := any(order{1})
-		if c == parquet.Codec {
+		if tabular {
 			good = []order{{1}}
 		}
 		data, err := c.Marshal(good)
@@ -110,7 +112,7 @@ func TestErrorClasses(t *testing.T) {
 			t.Errorf("%s: Marshal of a channel = %v", name, err)
 		}
 		var channel any = &struct{ ID chan int }{}
-		if c == parquet.Codec {
+		if tabular {
 			channel = &[]struct{ ID chan int }{}
 		}
 		for _, target := range []any{nil, order{}, (*order)(nil), channel} {
@@ -118,9 +120,14 @@ func TestErrorClasses(t *testing.T) {
 				t.Errorf("%s: Unmarshal into %#v = %v", name, target, err)
 			}
 		}
-		for _, bad := range [][]byte{data[:len(data)/2], append(bytes.Clone(data), 0xc1, '"')} {
+		badInputs := [][]byte{data[:len(data)/2], append(bytes.Clone(data), 0xc1, '"')}
+		if c == csv.Codec {
+			// Half of "ID\n1\n" is "ID", a valid header-only CSV; test empty input instead.
+			badInputs[0] = nil
+		}
+		for _, bad := range badInputs {
 			var target any = new(order)
-			if c == parquet.Codec {
+			if tabular {
 				target = new([]order)
 			}
 			err := c.Unmarshal(bad, target)
@@ -141,18 +148,18 @@ func TestErrorClasses(t *testing.T) {
 // one field.
 func TestStructTagRules(t *testing.T) {
 	type Base struct {
-		ID   int64 `msgpack:"id" toml:"id" yaml:"id"`
+		ID   int64 `msgpack:"id" toml:"id" yaml:"id" csv:"id"`
 		Kind string
 	}
 	type row struct {
 		Base
-		Kind string `msgpack:"Kind" toml:"Kind" yaml:"Kind" avro:"Kind" parquet:"Kind"`
-		Name string `msgpack:"name" toml:"name" yaml:"name" avro:"name" parquet:"name"`
-		Skip string `msgpack:"-" toml:"-" yaml:"-" avro:"-" parquet:"-"`
+		Kind string `msgpack:"Kind" toml:"Kind" yaml:"Kind" avro:"Kind" parquet:"Kind" csv:"Kind"`
+		Name string `msgpack:"name" toml:"name" yaml:"name" avro:"name" parquet:"name" csv:"name"`
+		Skip string `msgpack:"-" toml:"-" yaml:"-" avro:"-" parquet:"-" csv:"-"`
 	}
 	type dup struct {
-		A string `msgpack:"x" toml:"x" yaml:"x" avro:"x" parquet:"x"`
-		B string `msgpack:"x" toml:"x" yaml:"x" avro:"x" parquet:"x"`
+		A string `msgpack:"x" toml:"x" yaml:"x" avro:"x" parquet:"x" csv:"x"`
+		B string `msgpack:"x" toml:"x" yaml:"x" avro:"x" parquet:"x" csv:"x"`
 	}
 	in := row{Base{7, "base"}, "direct", "n", "secret"}
 	for _, c := range []codec.Codec{msgpack.Codec, toml.Codec, yaml.Codec} {
@@ -197,6 +204,17 @@ func TestStructTagRules(t *testing.T) {
 	var rows []flat
 	if err != nil || parquet.Codec.Unmarshal(data, &rows) != nil || rows[0] != (flat{Name: "n"}) {
 		t.Errorf("parquet skip = %+v, %v", rows, err)
+	}
+	// CSV promotes untagged embedded structs like MessagePack/TOML/YAML, skips
+	// "-", and rejects duplicate column names.
+	data, err = csv.Codec.Marshal([]row{in})
+	var csvRows []row
+	if err != nil || csv.Codec.Unmarshal(data, &csvRows) != nil || len(csvRows) != 1 ||
+		csvRows[0].ID != 7 || csvRows[0].Kind != "direct" || csvRows[0].Base.Kind != "" || csvRows[0].Skip != "" {
+		t.Errorf("csv promoted round trip = %+v, %v", csvRows, err)
+	}
+	if _, err := csv.Codec.Marshal([]dup{{"a", "b"}}); !errors.Is(err, codec.ErrUnsupportedType) {
+		t.Errorf("csv repeated name = %v", err)
 	}
 }
 
