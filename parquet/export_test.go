@@ -124,6 +124,12 @@ func RepeatedFile(kind string, rows int32) []byte {
 // chunk starts after the magic, holds the bytes of chunk and claims claimed
 // bytes.
 func malformedLayout(cols []malformedColumn, rows int64, chunk []byte, compression, claimed int64) []byte {
+	return malformedGroups(1, cols, rows, chunk, compression, claimed)
+}
+
+// malformedGroups is malformedLayout with a number of row groups, which all
+// have the same column chunk.
+func malformedGroups(groups int, cols []malformedColumn, rows int64, chunk []byte, compression, claimed int64) []byte {
 	out := append(bytes.Clone(magic), chunk...)
 	var m thriftWriter
 	m.begin()
@@ -145,23 +151,25 @@ func malformedLayout(cols []malformedColumn, rows int64, chunk []byte, compressi
 		m.end()
 	}
 	m.i64(3, rows)
-	m.list(4, tStruct, 1)
-	m.begin()
-	m.list(1, tStruct, len(cols))
-	for _, c := range cols {
+	m.list(4, tStruct, groups)
+	for range groups {
 		m.begin()
-		m.i64(2, int64(len(magic)))
-		m.structField(3)
-		m.i32(1, int32(c.phys))
-		m.i32(4, int32(compression))
-		m.i64(5, rows)
-		m.i64(7, claimed)
-		m.i64(9, int64(len(magic)))
-		m.end()
+		m.list(1, tStruct, len(cols))
+		for _, c := range cols {
+			m.begin()
+			m.i64(2, int64(len(magic)))
+			m.structField(3)
+			m.i32(1, int32(c.phys))
+			m.i32(4, int32(compression))
+			m.i64(5, rows)
+			m.i64(7, claimed)
+			m.i64(9, int64(len(magic)))
+			m.end()
+			m.end()
+		}
+		m.i64(3, rows)
 		m.end()
 	}
-	m.i64(3, rows)
-	m.end()
 	m.end()
 	out = append(out, m.buf...)
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(m.buf)))
@@ -230,6 +238,34 @@ func MalformedFiles() []MalformedFile {
 		h.end()
 		return append(h.buf, body...)
 	}()
+	// A dictionary of 128 Ki zeros takes 1 MiB and compresses to a few bytes.
+	sharedChunk := func() []byte {
+		zeros := make([]byte, 1<<20)
+		body := snappyEncode(zeros)
+		var h thriftWriter
+		h.begin()
+		h.i32(1, 2)
+		h.i32(2, int32(len(zeros)))
+		h.i32(3, int32(len(body)))
+		h.structField(7)
+		h.i32(1, int32(len(zeros)/8))
+		h.i32(2, encPlain)
+		h.end()
+		h.end()
+		index := snappyEncode([]byte{0, 2, 0}) // width 0, one run of one entry
+		dict := append(h.buf, body...)
+		h = thriftWriter{}
+		h.begin()
+		h.i32(1, 0)
+		h.i32(2, 3)
+		h.i32(3, int32(len(index)))
+		h.structField(5)
+		h.i32(1, 1)
+		h.i32(2, encRLEDictionary)
+		h.end()
+		h.end()
+		return append(append(dict, h.buf...), index...)
+	}()
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
 	_, _ = zw.Write(make([]byte, 8))
@@ -240,6 +276,7 @@ func MalformedFiles() []MalformedFile {
 	return []MalformedFile{
 		{"chunk larger than the file", malformedLayout(int64Col, 1, nil, 0, 1<<32), "column chunk exceeds the file", readAs[int64Row]},
 		{"chunk past the end", malformedLayout(int64Col, 1, nil, 0, 1<<20), "column chunk exceeds the file", readAs[int64Row]},
+		{"row groups that share a chunk", malformedGroups(1000, int64Col, 1, sharedChunk, 1, int64(len(sharedChunk))), "column chunks overlap", readAs[int64Row]},
 		{"rows without a missing column", file(int64Col, math.MaxInt32, nil, 0), "invalid metadata", streamAs[missingRow]},
 		{"rows of an optional column", file([]malformedColumn{{"A", typeInt64, true}}, math.MaxInt32, nil, 0), "invalid metadata", streamAs[optionalRow]},
 		{"rows of missing columns only", file(int64Col, math.MaxInt32, nil, 0), "limit", readAs[struct{ B *int64 }]},

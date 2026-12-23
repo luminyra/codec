@@ -80,7 +80,8 @@ type rowReader struct {
 	rowType  reflect.Type
 	bindings []binding
 	groups   []tstruct
-	group    int // next row group to load
+	group    int   // next row group to load
+	loaded   int64 // bytes of the column chunks read so far
 	chunks   []*chunk
 	row      int // next row in the loaded group
 	rows     int // rows in the loaded group
@@ -365,6 +366,11 @@ func (rr *rowReader) readChunk(meta tstruct, l *leaf, rows int) (*chunk, error) 
 	}
 	if start > rr.size || size > rr.size-start {
 		return nil, fmt.Errorf("%w: column chunk exceeds the file", errThrift)
+	}
+	// Chunks lie side by side. Row groups that share them would have a small
+	// file decompressed as often as it has row groups.
+	if rr.loaded += size; rr.loaded > rr.size {
+		return nil, fmt.Errorf("%w: column chunks overlap", errThrift)
 	}
 	data := make([]byte, size)
 	if _, err := rr.r.ReadAt(data, start); err != nil {

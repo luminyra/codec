@@ -83,7 +83,7 @@ For large exports, create a writer with `parquet.NewWriter[T]`, which returns an
 
 #### Untrusted Parquet input
 
-The default `parquet.Codec` lets each `Unmarshal` call fill up to 1 GiB, which suits files your own services write. **For payloads from other senders, such as messages consumed with `github.com/luminyra/dove`, register a codec with a lower `MaxBytes`.** A good starting point is about 16 times the transport's message size limit: for example 16 MiB for the NATS default `max_payload` of 1 MiB. Every concurrent handler can hold that much, so multiply by the consumer's concurrency to get the worst case. Files over the bound fail with an error matching `codec.ErrMalformed`, which dove treats as a permanent failure.
+The default `parquet.Codec` lets each `Unmarshal` call fill up to 1 GiB, which suits files your own services write. **For payloads from other senders, such as messages consumed with `github.com/luminyra/dove`, register a codec with a lower `MaxBytes`.** A good starting point is about 16 times the transport's message size limit: for example 16 MiB for the NATS default `max_payload` of 1 MiB. Every concurrent handler can hold that much, so multiply by the consumer's concurrency to get the worst case. Files over the bound fail with an error matching `codec.ErrMalformed`, which dove treats as a permanent failure. So do files whose row groups share column chunks, which no writer produces and which would have a small file decompressed again for every row group.
 
 ```go
 reports, err := parquet.NewCodec(parquet.CodecConfig{MaxBytes: 16 << 20})

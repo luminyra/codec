@@ -6,6 +6,10 @@
 
 - Added `github.com/luminyra/codec/csv` for safe tabular CSV and TSV encoding/decoding (`csv.Codec`, `csv.NewCodec`, `csv.Marshal`, `csv.Unmarshal`) and streaming typed reports (`csv.NewWriter[T]`, `csv.NewReader[T]`, `Reader.All`) using only the standard library. Includes `csv` struct tags (`-`, `omitempty`, `date`), embedded struct promotion, UTF-8 BOM emission and automatic stripping on read, default-safe spreadsheet formula injection protection (`EscapeFormulas`, `AllowFormulas`, `RejectFormulas`), configurable delimiters and strict header checks, `*csv.RowError` with row/line/column context, per-record byte limits (`MaxRowBytes`), row limits (`MaxRows`), and bounded allocation budgets.
 
+### Fixed
+
+- Parquet readers reject a file whose column chunks add up to more than the file, as when row groups share a chunk. `MaxBytes` counts rows only, so a 229 KB file with 2,000 row groups on one chunk was decompressed 2,000 times, allocating 49 GB in ten seconds.
+
 ## [0.6.0] - 2026-12-20
 
 Released as `v0.6.0`.
