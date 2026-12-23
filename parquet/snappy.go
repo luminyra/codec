@@ -21,6 +21,7 @@ func snappyDecode(src []byte, size int) ([]byte, error) {
 		return nil, errSnappy
 	}
 	dst := make([]byte, 0, size)
+	var err error
 	for i := k; i < len(src); {
 		tag := src[i]
 		switch tag & 3 {
@@ -51,7 +52,7 @@ func snappyDecode(src []byte, size int) ([]byte, error) {
 			}
 			length, offset := 4+int(tag>>2&7), int(tag&0xe0)<<3|int(src[i+1])
 			i += 2
-			if err := snappyCopy(&dst, offset, length, size); err != nil {
+			if dst, err = snappyCopy(dst, offset, length, size); err != nil {
 				return nil, err
 			}
 		case 2:
@@ -60,7 +61,7 @@ func snappyDecode(src []byte, size int) ([]byte, error) {
 			}
 			length, offset := 1+int(tag>>2), int(binary.LittleEndian.Uint16(src[i+1:]))
 			i += 3
-			if err := snappyCopy(&dst, offset, length, size); err != nil {
+			if dst, err = snappyCopy(dst, offset, length, size); err != nil {
 				return nil, err
 			}
 		case 3:
@@ -69,7 +70,7 @@ func snappyDecode(src []byte, size int) ([]byte, error) {
 			}
 			length, offset := 1+int(tag>>2), int(binary.LittleEndian.Uint32(src[i+1:]))
 			i += 5
-			if err := snappyCopy(&dst, offset, length, size); err != nil {
+			if dst, err = snappyCopy(dst, offset, length, size); err != nil {
 				return nil, err
 			}
 		}
@@ -81,17 +82,24 @@ func snappyDecode(src []byte, size int) ([]byte, error) {
 }
 
 // snappyCopy appends length bytes starting offset bytes back. The ranges may
-// overlap, which repeats a short pattern.
-func snappyCopy(dst *[]byte, offset, length, size int) error {
-	d := *dst
-	if offset <= 0 || offset > len(d) || length > size-len(d) {
-		return errSnappy
+// overlap, which repeats a short pattern. dst has room for size bytes.
+func snappyCopy(dst []byte, offset, length, size int) ([]byte, error) {
+	n := len(dst)
+	if offset <= 0 || offset > n || length > size-n {
+		return nil, errSnappy
 	}
-	for range length {
-		d = append(d, d[len(d)-offset])
+	dst = dst[:n+length]
+	if length < 16 { // as most are; calling copy would take longer
+		for i := n; i < len(dst); i++ {
+			dst[i] = dst[i-offset]
+		}
+		return dst, nil
 	}
-	*dst = d
-	return nil
+	// Each round doubles the bytes there are to copy from.
+	for from := n - offset; n < len(dst); {
+		n += copy(dst[n:], dst[from:n])
+	}
+	return dst, nil
 }
 
 const (
