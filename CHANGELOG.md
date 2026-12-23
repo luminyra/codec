@@ -9,6 +9,7 @@
 ### Fixed
 
 - Parquet readers reject a file whose column chunks add up to more than the file, as when row groups share a chunk. `MaxBytes` counts rows only, so a 229 KB file with 2,000 row groups on one chunk was decompressed 2,000 times, allocating 49 GB in ten seconds.
+- Avro: `New` reports a `ReaderSchema` in which a record that cannot be read is used again after a union that has another branch to offer. A pair of schemas counted as compatible once it had been looked at, so the mistake only showed when a value was decoded.
 
 ## [0.6.0] - 2026-12-20
 

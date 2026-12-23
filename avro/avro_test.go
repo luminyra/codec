@@ -290,3 +290,33 @@ func TestGenericTreeBudget(t *testing.T) {
 		t.Fatalf("Unmarshal with a larger budget = %v, %d items", err, len(out))
 	}
 }
+
+// A pair of schemas found incompatible in one branch of a union is still
+// incompatible where it stands alone, and so are the pairs that were taken
+// for compatible while it was under way.
+func TestIncompatiblePairIsRemembered(t *testing.T) {
+	record := func(first, second string) string {
+		return `{"type":"record","name":"R","fields":[{"name":"a","type":` + first + `},{"name":"b","type":` + second + `}]}`
+	}
+	x := func(typ string) string {
+		return `{"type":"record","name":"X","fields":[{"name":"v","type":"` + typ + `"}]}`
+	}
+	// X holds a list of Y, which refers back to X, before the field that differs.
+	loop := func(typ string) string {
+		return `{"type":"record","name":"X","fields":[{"name":"y","type":{"type":"array","items":
+			{"type":"record","name":"Y","fields":[{"name":"x","type":"X"}]}}},{"name":"v","type":"` + typ + `"}]}`
+	}
+	for name, tc := range map[string]struct {
+		writer, reader string
+		want           string
+	}{
+		"same pair":      {record(`[`+x("string")+`,"null"]`, `"X"`), record(`[`+x("long")+`,"null"]`, `"X"`), "field R.b: field X.v"},
+		"pair inside it": {record(`[`+loop("string")+`,"null"]`, `"Y"`), record(`[`+loop("long")+`,"null"]`, `"Y"`), "field R.b: field Y.x: field X.v"},
+		"compatible":     {record(`[`+loop("int")+`,"null"]`, `"X"`), record(`[`+loop("long")+`,"null"]`, `"X"`), ""},
+	} {
+		_, err := avro.New(avro.Config{Schema: tc.writer, ReaderSchema: tc.reader})
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: got %v, want %q", name, err, tc.want)
+		}
+	}
+}

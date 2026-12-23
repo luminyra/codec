@@ -100,14 +100,37 @@ func writerField(w *schema, rf *field) *field {
 	return nil
 }
 
+// checked remembers the pairs of schemas that compatible has looked at, so
+// that schemas which refer to themselves end and shared ones are read once.
+// A pair counts as compatible from the start of its check, which is what
+// makes recursion end. If it then fails, the pairs that passed since may have
+// passed only for that reason and are forgotten; a failure always holds.
+type checked struct {
+	results map[[2]*schema]error
+	passed  [][2]*schema // those with a nil result, in order
+}
+
 // compatible checks at construction time that every datum written with w can
 // be read as r. A writer union needs only one resolvable branch: data in other
 // branches fails when it is decoded, as the specification describes.
-func compatible(w, r *schema, seen map[[2]*schema]bool) error {
-	if seen[[2]*schema{w, r}] {
-		return nil
+func compatible(w, r *schema, seen *checked) (err error) {
+	pair := [2]*schema{w, r}
+	if err, ok := seen.results[pair]; ok {
+		return err
 	}
-	seen[[2]*schema{w, r}] = true
+	seen.results[pair] = nil
+	start := len(seen.passed)
+	seen.passed = append(seen.passed, pair)
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, p := range seen.passed[start:] {
+			delete(seen.results, p)
+		}
+		seen.passed = seen.passed[:start]
+		seen.results[pair] = err
+	}()
 	if w.kind == kindUnion {
 		var errs []error
 		for _, b := range w.branches {

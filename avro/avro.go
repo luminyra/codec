@@ -85,7 +85,7 @@ func New(cfg Config) (codec.Codec, error) {
 		if reader, err = parse(cfg.ReaderSchema); err != nil {
 			return nil, fmt.Errorf("avro: reader schema: %w", err)
 		}
-		if err := compatible(writer, reader, map[[2]*schema]bool{}); err != nil {
+		if err := compatible(writer, reader, &checked{results: map[[2]*schema]error{}}); err != nil {
 			return nil, fmt.Errorf("avro: incompatible reader schema: %w", err)
 		}
 	}
