@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
+Released as `v0.7.0`.
+
 ### Added
 
 - Added `github.com/luminyra/codec/csv` for safe tabular CSV and TSV encoding/decoding (`csv.Codec`, `csv.NewCodec`, `csv.Marshal`, `csv.Unmarshal`) and streaming typed reports (`csv.NewWriter[T]`, `csv.NewReader[T]`, `Reader.All`) using only the standard library. Includes `csv` struct tags (`-`, `omitempty`, `date`), embedded struct promotion, UTF-8 BOM emission and automatic stripping on read, default-safe spreadsheet formula injection protection (`EscapeFormulas`, `AllowFormulas`, `RejectFormulas`), configurable delimiters and strict header checks, `*csv.RowError` with row/line/column context, per-record byte limits (`MaxRowBytes`), row limits (`MaxRows`), and bounded allocation budgets.
