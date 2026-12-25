@@ -62,8 +62,10 @@ import (
 //
 // Fields that data does not mention keep their values: maps are merged and
 // sequences replace slices. Unmarshal reports a syntax error with its line,
-// or every value that does not fit, each with its line and key. Mappings and
-// sequences nest up to 512 levels.
+// or every value that does not fit, each with its line and key. An error names
+// keys and never quotes a value, which may be a password; only the error of a
+// type's own UnmarshalText method is passed on as it is. Mappings and sequences
+// nest up to 512 levels.
 func Unmarshal(data []byte, v any) error {
 	root, err := parse(data)
 	if err == nil {
@@ -463,7 +465,7 @@ func checkPlain(num int, text string, key bool) {
 			fail(num, "complex keys (?) are not supported")
 		}
 	case '|', '>', '[', ']', '{', '}', ',', '#', '%', '@', '`':
-		fail(num, "a plain string cannot start with %q", text[:1])
+		fail(num, "a plain string cannot start with a reserved character; quote the string")
 	case '-':
 		if isItem(text) {
 			fail(num, "a plain string cannot start with a sequence indicator")
@@ -498,7 +500,7 @@ func (p *parser) blockScalar(l line, header string, indent int) *tree.Node {
 		}
 	}
 	if !commentOrEnd(h) {
-		fail(l.num, "invalid block scalar header %q", header)
+		fail(l.num, "unexpected text after | or >; start the text on the next line")
 	}
 	p.i++
 	contentIndent := indent + explicit
@@ -822,12 +824,12 @@ func unquote(num int, s string) string {
 			hex := s[i+1 : min(i+1+n, len(s))]
 			r, err := strconv.ParseUint(hex, 16, 32)
 			if len(hex) != n || err != nil || !utf8.ValidRune(rune(r)) {
-				fail(num, "invalid escape \\%c%s", c, hex)
+				fail(num, "invalid Unicode escape in string")
 			}
 			b.WriteRune(rune(r))
 			i += n
 		default:
-			fail(num, "invalid escape \\%c", c)
+			fail(num, `invalid escape in string; write a backslash as \\, or use single quotes`)
 		}
 	}
 	return b.String()
@@ -860,7 +862,7 @@ func resolve(s string) (any, error) {
 			return f, nil
 		}
 		if errors.Is(err, strconv.ErrRange) {
-			return nil, fmt.Errorf("float %q out of range", s)
+			return nil, errors.New("float out of range")
 		}
 		return s, nil
 	case s != "" && (s[0] == '+' || s[0] == '-'):
@@ -879,5 +881,5 @@ func resolve(s string) (any, error) {
 		}
 		return n, nil
 	}
-	return nil, fmt.Errorf("integer %q out of range", s)
+	return nil, errors.New("integer out of range")
 }
