@@ -82,3 +82,17 @@ func TestErrorsHideValues(t *testing.T) {
 		}
 	}
 }
+
+// TestErrorsSayWhatToWrite checks that an error without the value still tells
+// how to mend it.
+func TestErrorsSayWhatToWrite(t *testing.T) {
+	for _, value := range []string{"918273645546", "8273.6455", "true"} {
+		var v struct {
+			Text string `toml:"text"`
+		}
+		err := Unmarshal([]byte("text = "+value), &v)
+		if err == nil || !strings.Contains(err.Error(), "line 1: text: ") || !strings.HasSuffix(err.Error(), "; put the value in quotes") {
+			t.Errorf("text = %s: %v", value, err)
+		}
+	}
+}
