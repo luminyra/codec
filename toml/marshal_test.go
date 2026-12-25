@@ -196,8 +196,8 @@ func TestNonexistentLocalTimes(t *testing.T) {
 			}
 			before := cfg.Value
 			err = toml.Unmarshal(doc, &cfg)
-			if err == nil || !strings.Contains(err.Error(), "does not exist in") || !cfg.Value.Equal(before) {
-				t.Errorf("time in gap = %v, %v; want previous value %v and an error", cfg.Value, err, before)
+			if err == nil || !strings.Contains(err.Error(), "does not exist in") || strings.Contains(err.Error(), tt.gap[:len("2006-01-02")]) || !cfg.Value.Equal(before) {
+				t.Errorf("time in gap = %v, %v; want previous value %v and an error without the time", cfg.Value, err, before)
 			}
 		})
 	}
