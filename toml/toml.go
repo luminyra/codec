@@ -42,7 +42,9 @@ import (
 //
 // Fields that data does not mention keep their values: maps are merged and
 // arrays replace slices. Unmarshal reports a syntax error with its line, or
-// every value that does not fit, each with its line and key. Tables and
+// every value that does not fit, each with its line and key. An error names
+// keys and never quotes a value, which may be a password; only the error of a
+// type's own UnmarshalText method is passed on as it is. Tables and
 // arrays nest up to 512 levels, and a dotted key has at most 512 parts.
 func Unmarshal(data []byte, v any) error {
 	root, err := parse(data)
@@ -405,6 +407,10 @@ func digits(s string, i int, class func(byte) bool) (int, bool) {
 	return i, true
 }
 
+// invalidValue does not quote the value, which may be a password that lacks
+// its quotes.
+const invalidValue = "invalid value; put strings in quotes"
+
 func (p *parser) number(tok string) any {
 	switch tok {
 	case "inf", "+inf":
@@ -429,11 +435,11 @@ func (p *parser) number(tok string) any {
 		}
 		if base != 0 {
 			if end, ok := digits(tok, 2, class); !ok || end != len(tok) {
-				p.fail("invalid number %q", tok)
+				p.fail(invalidValue)
 			}
 			n, err := strconv.ParseInt(strings.ReplaceAll(tok[2:], "_", ""), base, 64)
 			if err != nil {
-				p.fail("integer %s out of range", tok)
+				p.fail("integer out of range")
 			}
 			return n
 		}
@@ -445,12 +451,12 @@ func (p *parser) number(tok string) any {
 	start := i
 	i, ok := digits(tok, i, isDigit)
 	if !ok || tok[start] == '0' && i-start > 1 {
-		p.fail("invalid number %q", tok)
+		p.fail(invalidValue)
 	}
 	float := false
 	if i < len(tok) && tok[i] == '.' {
 		if i, ok = digits(tok, i+1, isDigit); !ok {
-			p.fail("invalid number %q", tok)
+			p.fail(invalidValue)
 		}
 		float = true
 	}
@@ -460,24 +466,24 @@ func (p *parser) number(tok string) any {
 			i++
 		}
 		if i, ok = digits(tok, i, isDigit); !ok {
-			p.fail("invalid number %q", tok)
+			p.fail(invalidValue)
 		}
 		float = true
 	}
 	if i != len(tok) {
-		p.fail("invalid value %q", tok)
+		p.fail(invalidValue)
 	}
 	clean := strings.ReplaceAll(tok, "_", "")
 	if !float {
 		n, err := strconv.ParseInt(clean, 10, 64)
 		if err != nil {
-			p.fail("integer %s out of range", tok)
+			p.fail("integer out of range")
 		}
 		return n
 	}
 	f, err := tree.ParseFloat(clean, 64)
 	if err != nil {
-		p.fail("float %s out of range", tok)
+		p.fail("float out of range")
 	}
 	return f
 }
@@ -508,7 +514,7 @@ func (p *parser) dateTime(tok string) tree.Time {
 		date, clock = tok[:10], tok[10:]
 		if clock != "" {
 			if c := clock[0]; len(clock) == 1 || (c != 'T' && c != 't' && c != ' ') {
-				p.fail("invalid date-time %q", tok)
+				p.fail("invalid date-time")
 			}
 			clock = clock[1:]
 		}
@@ -516,13 +522,13 @@ func (p *parser) dateTime(tok string) tree.Time {
 	var frac, offset string
 	if clock != "" {
 		if len(clock) < 8 || !pattern(clock[:8], "dd:dd:dd") {
-			p.fail("invalid date-time %q", tok)
+			p.fail("invalid date-time")
 		}
 		rest := clock[8:]
 		if strings.HasPrefix(rest, ".") {
 			end, ok := digits(rest, 1, isDigit)
 			if !ok || strings.Contains(rest[:end], "_") {
-				p.fail("invalid date-time %q", tok)
+				p.fail("invalid date-time")
 			}
 			frac, rest = rest[:min(end, 10)], rest[end:] // nanoseconds at most
 		}
@@ -532,11 +538,11 @@ func (p *parser) dateTime(tok string) tree.Time {
 			offset = "Z"
 		case date != "" && len(rest) == 6 && (rest[0] == '+' || rest[0] == '-') && pattern(rest[1:], "dd:dd"):
 			if rest[1:3] > "23" || rest[4:6] > "59" {
-				p.fail("invalid date-time %q", tok)
+				p.fail("invalid date-time")
 			}
 			offset = rest
 		default:
-			p.fail("invalid date-time %q", tok)
+			p.fail("invalid date-time")
 		}
 		clock = clock[:8]
 	}
@@ -553,7 +559,7 @@ func (p *parser) dateTime(tok string) tree.Time {
 		t, err = time.Parse(time.RFC3339Nano, date+"T"+clock+frac+offset)
 	}
 	if err != nil {
-		p.fail("invalid date-time %q", tok)
+		p.fail("invalid date-time")
 	}
 	result := tree.Time{Time: t, Local: offset == "", Text: tok}
 	if result.Local {
@@ -692,12 +698,12 @@ func (p *parser) escape(b *strings.Builder) {
 		hex := string(p.src[p.pos:min(p.pos+n, len(p.src))])
 		r, err := strconv.ParseUint(hex, 16, 32)
 		if len(hex) != n || err != nil || !utf8.ValidRune(rune(r)) {
-			p.fail("invalid escape \\%c%s", c, hex)
+			p.fail("invalid Unicode escape in string")
 		}
 		b.WriteRune(rune(r))
 		p.pos += n
 	default:
-		p.fail("invalid escape \\%c", c)
+		p.fail(`invalid escape in string; write a backslash as \\, or use single quotes`)
 	}
 }
 

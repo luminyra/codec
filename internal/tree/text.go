@@ -55,28 +55,31 @@ func isNumber(t reflect.Type) bool {
 // parseText parses s into v, whose type is scalar: an
 // encoding.TextUnmarshaler, a time.Duration, raw []byte, a string, a bool or
 // a decimal number. These are the rules github.com/luminyra/conf applies to
-// environment variables.
+// environment variables. Its errors do not contain s.
 func parseText(v reflect.Value, s string) error {
 	t := v.Type()
 	switch {
 	case textual(t):
 		p := reflect.New(t)
 		if err := p.Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(s)); err != nil {
-			return fmt.Errorf("invalid %s %q: %w", t, s, err)
+			if t == timeType { // its error quotes the text
+				return errors.New("invalid time.Time; want a time such as 2006-01-02T15:04:05Z")
+			}
+			return fmt.Errorf("invalid %s: %w", t, err)
 		}
 		if t == timeType && !strings.HasSuffix(s, "Z") {
 			// Time.UnmarshalText accepts and normalizes +05:60 and +24:00.
 			// An otherwise valid RFC 3339 numeric offset ends in ±HH:MM.
 			offset := s[len(s)-6:]
 			if offset[1:3] > "23" || offset[4:] > "59" {
-				return fmt.Errorf("invalid UTC offset %q", offset)
+				return errors.New("invalid UTC offset")
 			}
 		}
 		v.Set(p.Elem())
 	case t == durationType:
 		d, err := time.ParseDuration(s)
 		if err != nil {
-			return fmt.Errorf("invalid duration %q", s)
+			return errors.New("invalid duration; want one such as 30s")
 		}
 		v.SetInt(int64(d))
 	case t == bytesType:
@@ -86,19 +89,19 @@ func parseText(v reflect.Value, s string) error {
 	case t.Kind() == reflect.Bool:
 		b, err := strconv.ParseBool(s)
 		if err != nil {
-			return fmt.Errorf("invalid bool %q", s)
+			return errors.New("invalid bool; want true or false")
 		}
 		v.SetBool(b)
 	case v.CanInt():
 		n, err := strconv.ParseInt(s, 10, t.Bits())
 		if err != nil {
-			return numError(t, s, err)
+			return numError(t, err)
 		}
 		v.SetInt(n)
 	case v.CanUint():
 		n, err := strconv.ParseUint(s, 10, t.Bits())
 		if err != nil {
-			return numError(t, s, err)
+			return numError(t, err)
 		}
 		v.SetUint(n)
 	default: // a float: scalar admits no other kind
@@ -113,7 +116,7 @@ func parseText(v reflect.Value, s string) error {
 		}
 		f, err := ParseFloat(s, t.Bits())
 		if err != nil {
-			return numError(t, s, err)
+			return numError(t, err)
 		}
 		// A plain decimal integer should keep its value when the
 		// configuration field requests a float instead.
@@ -125,7 +128,7 @@ func parseText(v reflect.Value, s string) error {
 			if integer, ok := new(big.Int).SetString(s, 10); ok {
 				rounded, _ := new(big.Float).SetFloat64(f).Int(nil)
 				if rounded.Cmp(integer) != 0 {
-					return fmt.Errorf("integer %s cannot be represented exactly as %s", s, t)
+					return fmt.Errorf("integer cannot be represented exactly as %s", t)
 				}
 			}
 		}
@@ -155,9 +158,9 @@ func ParseFloat(s string, bits int) (float64, error) {
 	return f, nil
 }
 
-func numError(t reflect.Type, s string, err error) error {
+func numError(t reflect.Type, err error) error {
 	if errors.Is(err, strconv.ErrRange) {
-		return fmt.Errorf("value %q out of range for %s", s, t)
+		return fmt.Errorf("value out of range for %s", t)
 	}
-	return fmt.Errorf("invalid %s %q", t, s)
+	return fmt.Errorf("invalid %s", t)
 }
