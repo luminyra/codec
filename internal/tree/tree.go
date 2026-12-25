@@ -73,7 +73,9 @@ type Time struct {
 // null sets the zero value. A scalar is parsed by the rules of parseText;
 // plain resolves a plain scalar stored in an any.
 //
-// Decode reports every problem it finds, each with its line and key path.
+// Decode reports every problem it finds, each with its line and key path. The
+// messages never quote a value: it may be a password that lacks its quotes.
+// Only an error of a type's own UnmarshalText is passed on as it is.
 // Maps and lists nested deeper than [limit.MaxDepth] are an error. The typed
 // slices, arrays, maps and pointers it allocates share a [limit.Budget]
 // scaled from input, the size of the document in bytes, so a short document
@@ -190,7 +192,7 @@ func (d *decoder) decode(n *Node, v reflect.Value, depth int) {
 	case t == timeType && n.Kind == Scalar:
 		if tt, ok := n.Value.(Time); ok {
 			if tt.Nonexistent {
-				d.fail(n, "local date/time %q does not exist in %s", tt.Text, time.Local)
+				d.fail(n, "local date/time does not exist in %s", time.Local)
 				return
 			}
 			v.Set(reflect.ValueOf(tt.Time))
@@ -278,14 +280,14 @@ func (d *decoder) decodeScalar(n *Node, v reflect.Value) {
 	}
 	if s, ok := n.Value.(string); ok {
 		if n.Quoted && !stringLike(t) {
-			d.fail(n, "cannot use the string %q as %s", s, t)
+			d.fail(n, "cannot use a quoted string as %s", t)
 		} else if err := parseText(v, s); err != nil {
 			d.fail(n, "%v", err)
 		}
 		return
 	}
 	if stringLike(t) {
-		hint := ""
+		hint := "; put the value in quotes"
 		if t == durationType {
 			hint = `; write durations as strings such as "30s"`
 		}
@@ -295,19 +297,19 @@ func (d *decoder) decodeScalar(n *Node, v reflect.Value) {
 	if setTyped(v, n.Value) {
 		return
 	}
-	switch x := n.Value.(type) {
+	switch n.Value.(type) {
 	case int64:
 		if v.CanFloat() {
-			d.fail(n, "integer %d cannot be represented exactly as %s", x, t)
+			d.fail(n, "integer cannot be represented exactly as %s", t)
 			return
 		}
 		if isNumber(t) {
-			d.fail(n, "value %d out of range for %s", x, t)
+			d.fail(n, "integer out of range for %s", t)
 			return
 		}
 	case float64:
 		if t.Kind() == reflect.Float32 {
-			d.fail(n, "value %v out of range for float32", x)
+			d.fail(n, "float out of range for float32")
 			return
 		}
 	}
@@ -351,18 +353,18 @@ func setTyped(v reflect.Value, x any) bool {
 	return false
 }
 
+// describe names the kind of a TOML value that is not a string, never the
+// value.
 func describe(v any) string {
-	switch x := v.(type) {
+	switch v.(type) {
 	case bool:
-		return fmt.Sprintf("the bool %t", x)
+		return "a bool"
 	case int64:
-		return fmt.Sprintf("the integer %d", x)
+		return "an integer"
 	case float64:
-		return fmt.Sprintf("the float %v", x)
-	case Time:
-		return "the date-time " + x.Text
+		return "a float"
 	}
-	return fmt.Sprintf("%v", v)
+	return "a date or time"
 }
 
 // generic returns n as an any holds it: a map[string]any, an []any, nil or

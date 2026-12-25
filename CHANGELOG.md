@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Security
+
+- TOML and YAML decoding errors no longer quote the value they are about. A password or key made of digits, such as `admin_token = 918273645546`, or one that starts like a date or a hexadecimal number, reached the error, and with it the log, when its quotes were missing: `cannot use the integer 918273645546 as string`. The error is now `line 1: admin_token: cannot use an integer as string; put the value in quotes`. Syntax errors, range errors and invalid escapes do not show the text either. The line and the key are still named, and so are keys that are unknown or defined twice. An error of a type's own `UnmarshalText` method is passed on as it is, so a type that holds a secret must not quote it.
+
 ## [0.7.0] - 2026-12-23
 
 Released as `v0.7.0`.
