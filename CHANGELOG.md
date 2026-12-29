@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [proto 0.1.4] - 2026-12-29
+
+Released as `proto/v0.1.4`.
+
+### Dependencies
+
+- [`proto`](https://github.com/luminyra/codec/compare/proto/v0.1.3...proto/v0.1.4) updates its Go module dependencies, including `codec v0.7.1`.
+
 ## [0.7.1] - 2026-12-27
 
 Released as `v0.7.1`.
