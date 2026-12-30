@@ -20,7 +20,8 @@ fmt: ## Format all Go files
 	gofmt -w .
 
 fmt-check: ## Check formatting
-	@files="$$(gofmt -l .)"; if [ -n "$$files" ]; then echo "$$files"; exit 1; fi
+	@files="$$(gofmt -l .)" || exit 1; \
+	test -z "$$files" || { echo "Run gofmt on:"; echo "$$files"; exit 1; }
 
 TIDY = GOWORK=off $(GO) mod tidy -diff
 
@@ -31,10 +32,11 @@ vet: ## Run static analysis
 	$(call in_modules,$(GO) vet ./...)
 
 fix: ## Fail if go fix would change a file in any module (the CI gate)
-	@status=0; for mod in $$(find . -name go.mod -not -path './.git/*' | sort); do \
-		dir=$$(dirname "$$mod"); out=$$(cd "$$dir" && $(GO) fix -diff ./...) || status=1; \
-		if [ -n "$$out" ]; then printf '%s\n' "$$out"; status=1; fi; \
-	done; exit $$status
+	@test -f go.mod && find . -name go.mod -not -path './.git/*' -exec sh -c ' \
+		status=0; for mod do \
+			dir=$${mod%/*}; out=$$(cd "$$dir" && $(GO) fix -diff ./...) || status=1; \
+			if [ -n "$$out" ]; then printf "%s\n" "$$out"; status=1; fi; \
+		done; exit $$status' sh {} +
 
 test: ## Run the tests
 	$(call in_modules,$(GO) test -count=1 ./...)
@@ -42,9 +44,11 @@ test: ## Run the tests
 race: ## Run shuffled race tests
 	$(call in_modules,$(GO) test -race -count=1 -shuffle=on ./...)
 
-cover: ## Check coverage separately in each module
-	$(call in_modules,$(GO) test -race -count=1 -shuffle=on -coverpkg=./... -coverprofile=coverage.out ./... && \
-	$(GO) tool cover -func=coverage.out | awk -v min="$(COVER_MIN)" '/^total:/ { print "coverage: " $$NF; exit !($$NF+0 >= min) }')
+# Race instrumentation on atomic coverage counters slows down Parquet decoding.
+cover: race ## Run race tests, then check coverage in each module
+	$(call in_modules,$(GO) test -count=1 -shuffle=on -coverpkg=./... -coverprofile=coverage.out ./... && \
+	report=$$($(GO) tool cover -func=coverage.out) && \
+	printf '%s\n' "$$report" | awk -v min="$(COVER_MIN)" '/^total:/ { print "coverage: " $$NF " (minimum " min "%)"; ok = ($$NF+0 >= min) } END { exit !ok }')
 
 bench: ## Save benchmarks in each module (BENCH=regexp, COUNT=runs)
 	$(call in_modules,$(GO) test -run='^$$' -bench='$(BENCH)' -benchmem -count=$(COUNT) ./... > bench.txt && cat bench.txt)
